@@ -3,6 +3,9 @@ package com.ytm.cmdwidget
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
@@ -34,14 +37,55 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = YtmGlanceWidget()
+}
+
+// Génère un rendu matriciel pointillé authentique style Nothing OS
+object NothingDotRenderer {
+    fun renderDotText(text: String, textSizePx: Float, colorInt: Int, maxWidthPx: Int = 520): Bitmap {
+        val srcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            textSize = textSizePx
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        val rawW = srcPaint.measureText(text).toInt().coerceIn(20, maxWidthPx)
+        val rawH = (textSizePx * 1.35f).toInt().coerceAtLeast(24)
+
+        val srcBmp = Bitmap.createBitmap(rawW, rawH, Bitmap.Config.ARGB_8888)
+        val srcCanvas = Canvas(srcBmp)
+        srcCanvas.drawText(text, 0f, textSizePx, srcPaint)
+
+        val outBmp = Bitmap.createBitmap(rawW, rawH, Bitmap.Config.ARGB_8888)
+        val outCanvas = Canvas(outBmp)
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = colorInt
+            style = Paint.Style.FILL
+        }
+
+        val step = (textSizePx / 9f).toInt().coerceIn(3, 5)
+        val radius = step * 0.38f
+
+        for (y in 0 until rawH step step) {
+            for (x in 0 until rawW step step) {
+                val pixel = srcBmp.getPixel(x, y)
+                val alpha = android.graphics.Color.alpha(pixel)
+                if (alpha > 90) {
+                    outCanvas.drawCircle(x + step / 2f, y + step / 2f, radius, dotPaint)
+                }
+            }
+        }
+        srcBmp.recycle()
+        return outBmp
+    }
 }
 
 class YtmGlanceWidget : GlanceAppWidget() {
@@ -78,12 +122,12 @@ class YtmGlanceWidget : GlanceAppWidget() {
         suggestionsWithArt: List<Pair<TrackSuggestion, Bitmap?>>
     ) {
         val cmdGreen = Color(0xFF38B05A)
-        val cmdGreenDim = Color(0x2638B05A)
-        val textPrimary = Color(0xFFF4F4F4)
-        val textMuted = Color(0xFF888888)
+        val cmdGreenDim = Color(0x2238B05A)
+        val textPrimary = Color(0xFFF5F5F5)
+        val textMuted = Color(0xFF8A8A8A)
         val cardSurface = Color(MusicRepository.ambientColor)
-        val pillDark = Color(0xFF161616)
-        val borderSubtle = Color(0xFF2C2C2C)
+        val pillDark = Color(0xFF141414)
+        val borderSubtle = Color(0xFF2E2E2E)
 
         Column(
             modifier = GlanceModifier
@@ -91,6 +135,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 .background(Color.Transparent)
                 .padding(2.dp)
         ) {
+            // ==========================================
+            // BLOC 1 : LECTEUR NOTHING OS / CMD (HAUT)
+            // ==========================================
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -109,7 +156,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         Column(
                             modifier = GlanceModifier
                                 .fillMaxWidth()
-                                .background(Color(0xFF0C0C0C))
+                                .background(Color(0xFF0A0A0A))
                                 .cornerRadius(14.dp)
                                 .padding(10.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
@@ -248,13 +295,13 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     provider = ImageProvider(cover),
                                     contentDescription = "Jaquette",
                                     modifier = GlanceModifier
-                                        .size(62.dp)
+                                        .size(64.dp)
                                         .cornerRadius(14.dp)
                                 )
                             } else {
                                 Box(
                                     modifier = GlanceModifier
-                                        .size(62.dp)
+                                        .size(64.dp)
                                         .background(Color(0xFF0A0A0A))
                                         .cornerRadius(14.dp),
                                     contentAlignment = Alignment.Center
@@ -274,16 +321,20 @@ class YtmGlanceWidget : GlanceAppWidget() {
                             Spacer(modifier = GlanceModifier.width(12.dp))
 
                             Column(modifier = GlanceModifier.defaultWeight()) {
-                                Text(
-                                    text = MusicRepository.currentTitle,
-                                    maxLines = 1,
-                                    style = TextStyle(
-                                        color = ColorProvider(textPrimary),
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
+                                // Titre rendu en police matricielle Nothing Dot
+                                val dotTitleBmp = NothingDotRenderer.renderDotText(
+                                    text = MusicRepository.currentTitle.uppercase(),
+                                    textSizePx = 34f,
+                                    colorInt = android.graphics.Color.parseColor("#F5F5F5")
                                 )
+                                Image(
+                                    provider = ImageProvider(dotTitleBmp),
+                                    contentDescription = MusicRepository.currentTitle,
+                                    modifier = GlanceModifier.height(18.dp)
+                                )
+
+                                Spacer(modifier = GlanceModifier.height(2.dp))
+
                                 Text(
                                     text = MusicRepository.currentArtist,
                                     maxLines = 1,
@@ -296,21 +347,18 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
                                 Spacer(modifier = GlanceModifier.height(5.dp))
 
-                                Row(
-                                    modifier = GlanceModifier
-                                        .fillMaxWidth()
-                                        .height(2.dp)
-                                        .background(Color(0xFF2E2E2E))
-                                ) {
-                                    Box(
-                                        modifier = GlanceModifier
-                                            .width(90.dp)
-                                            .height(2.dp)
-                                            .background(cmdGreen)
-                                    ) {}
-                                }
+                                // Séparateur pointillé style Nothing OS
+                                Text(
+                                    text = "····································",
+                                    maxLines = 1,
+                                    style = TextStyle(
+                                        color = ColorProvider(cmdGreen),
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                )
 
-                                Spacer(modifier = GlanceModifier.height(7.dp))
+                                Spacer(modifier = GlanceModifier.height(5.dp))
 
                                 Row(
                                     modifier = GlanceModifier.fillMaxWidth(),
@@ -337,6 +385,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
             Spacer(modifier = GlanceModifier.height(6.dp))
 
+            // ==========================================
+            // BLOC 2 : STYLES + 4 POCHETTES CARRÉES (BAS)
+            // ==========================================
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -369,7 +420,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     .defaultWeight()
                                     .background(if (selected) cmdGreen else pillDark)
                                     .cornerRadius(8.dp)
-                                    .padding(vertical = 6.dp)
+                                    .padding(vertical = 7.dp)
                                     .clickable(
                                         actionRunCallback<SelectStyleAction>(
                                             actionParametersOf(STYLE_KEY to style)
@@ -501,7 +552,7 @@ class PlayPauseAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.isPlaying = !MusicRepository.isPlaying
         dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-        YtmGlanceWidget().update(context, glanceId)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
@@ -524,7 +575,7 @@ class PrevAction : ActionCallback {
 class ToggleLikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.toggleLikeCurrent(context)
-        YtmGlanceWidget().update(context, glanceId)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
@@ -532,14 +583,14 @@ class RequestDislikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val key = "${MusicRepository.currentTitle.lowercase()}|${MusicRepository.currentArtist.lowercase()}"
         MusicRepository.setPendingDislike(context, key)
-        YtmGlanceWidget().update(context, glanceId)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
 class CancelDislikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setPendingDislike(context, null)
-        YtmGlanceWidget().update(context, glanceId)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
@@ -559,7 +610,8 @@ class SelectStyleAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val style = parameters[STYLE_KEY] ?: return
         MusicRepository.setActiveStyle(context, style)
-        YtmGlanceWidget().update(context, glanceId)
+        // Force le rafraîchissement global Samsung One UI immédiatement
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
@@ -567,7 +619,7 @@ class RefreshSuggestionsAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val style = MusicRepository.getActiveStyle(context)
         MusicRepository.fetchSuggestionsForStyle(context, style, forceRefresh = true)
-        YtmGlanceWidget().update(context, glanceId)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
