@@ -33,7 +33,9 @@ class MainActivity : ComponentActivity() {
                 },
                 onForceSync = {
                     CoroutineScope(Dispatchers.IO).launch {
-                        forceFullWidgetSync(this@MainActivity)
+                        MusicListenerService.syncWithActiveMediaSession(this@MainActivity)
+                        androidx.glance.appwidget.updateAll(this@MainActivity)
+
                     }
                 }
             )
