@@ -3,7 +3,10 @@ package com.ytm.cmdwidget
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.net.Uri
+import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -27,6 +30,7 @@ import androidx.glance.layout.*
 import androidx.glance.text.FontFamily
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
+import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 
@@ -37,12 +41,12 @@ class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
 class YtmGlanceWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
+        MusicListenerService.syncWithActiveMediaSession(context)
         val activeStyle = MusicRepository.getActiveStyle(context)
         val isLiked = MusicRepository.isCurrentLiked(context)
         val pendingDislike = MusicRepository.getPendingDislike(context)
         val suggestions = MusicRepository.fetchSuggestionsForStyle(context, activeStyle)
 
-        // Télécharge les 4 pochettes de suggestions
         val coverBitmaps = suggestions.map { track ->
             track to MusicRepository.downloadBitmap(track.coverUrl)
         }
@@ -65,332 +69,359 @@ class YtmGlanceWidget : GlanceAppWidget() {
         suggestionsWithArt: List<Pair<TrackSuggestion, Bitmap?>>
     ) {
         val cmdGreen = Color(0xFF38B05A)
-        val textPrimary = Color(0xFFF2F2F2)
-        val textMuted = Color(0xFF8C8C8C)
+        val cmdGreenDim = Color(0x2438B05A)
+        val textPrimary = Color(0xFFF5F5F5)
+        val textMuted = Color(0xFF8A8A8A)
         val cardSurface = Color(MusicRepository.ambientColor)
-        val chipBg = Color(0xFF1E1E1E)
+        val pillDark = Color(0xFF1A1A1A)
+        val borderSubtle = Color(0xFF2B2B2B)
 
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
                 .background(Color.Transparent)
-                .padding(4.dp)
+                .padding(2.dp)
         ) {
             // ==========================================
-            // BLOC 1 : LECTEUR COMPACT (MVP3)
+            // BLOC 1 : LECTEUR NOTHING OS / CMD (HAUT)
             // ==========================================
-            Column(
+            Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .background(cardSurface)
-                    .cornerRadius(20.dp)
-                    .padding(12.dp)
+                    .background(borderSubtle)
+                    .cornerRadius(22.dp)
+                    .padding(1.dp)
             ) {
-                if (pendingDislike != null) {
-                    // Pop-up de confirmation Dislike intégrée au bloc
-                    Column(
-                        modifier = GlanceModifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF111111))
-                            .cornerRadius(12.dp)
-                            .padding(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "MASQUER CE TITRE ?",
-                            style = TextStyle(
-                                color = ColorProvider(cmdGreen),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
+                Column(
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .background(cardSurface)
+                        .cornerRadius(21.dp)
+                        .padding(12.dp)
+                ) {
+                    if (pendingDislike != null) {
+                        Column(
+                            modifier = GlanceModifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF0E0E0E))
+                                .cornerRadius(14.dp)
+                                .padding(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "[ MASQUER CE TITRE ? ]",
+                                style = TextStyle(
+                                    color = ColorProvider(cmdGreen),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             )
-                        )
-                        Spacer(modifier = GlanceModifier.height(4.dp))
-                        Text(
-                            text = MusicRepository.currentTitle,
-                            maxLines = 1,
-                            style = TextStyle(
-                                color = ColorProvider(textPrimary),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
+                            Spacer(modifier = GlanceModifier.height(4.dp))
+                            Text(
+                                text = MusicRepository.currentTitle,
+                                maxLines = 1,
+                                style = TextStyle(
+                                    color = ColorProvider(textPrimary),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             )
-                        )
-                        Spacer(modifier = GlanceModifier.height(8.dp))
+                            Spacer(modifier = GlanceModifier.height(8.dp))
+                            Row(
+                                modifier = GlanceModifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = GlanceModifier
+                                        .background(pillDark)
+                                        .cornerRadius(8.dp)
+                                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                                        .clickable(actionRunCallback<CancelDislikeAction>())
+                                ) {
+                                    Text(
+                                        text = "ANNULER",
+                                        style = TextStyle(
+                                            color = ColorProvider(textMuted),
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    )
+                                }
+                                Spacer(modifier = GlanceModifier.width(10.dp))
+                                Box(
+                                    modifier = GlanceModifier
+                                        .background(cmdGreen)
+                                        .cornerRadius(8.dp)
+                                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                                        .clickable(actionRunCallback<ConfirmDislikeAction>())
+                                ) {
+                                    Text(
+                                        text = "CONFIRMER",
+                                        style = TextStyle(
+                                            color = ColorProvider(Color.Black),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // Ligne supérieure : Badge style + Coeur + Dislike
                         Row(
                             modifier = GlanceModifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = GlanceModifier
-                                    .background(chipBg)
-                                    .cornerRadius(8.dp)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                                    .clickable(actionRunCallback<CancelDislikeAction>())
+                                    .background(cmdGreenDim)
+                                    .cornerRadius(6.dp)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
                             ) {
                                 Text(
-                                    text = "ANNULER",
+                                    text = "● ${activeStyle.uppercase()}",
                                     style = TextStyle(
-                                        color = ColorProvider(textMuted),
-                                        fontSize = 10.sp,
+                                        color = ColorProvider(cmdGreen),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 )
                             }
-                            Spacer(modifier = GlanceModifier.width(10.dp))
+
+                            Spacer(modifier = GlanceModifier.defaultWeight())
+
                             Box(
                                 modifier = GlanceModifier
-                                    .background(cmdGreen)
+                                    .background(if (isLiked) cmdGreenDim else pillDark)
                                     .cornerRadius(8.dp)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                                    .clickable(actionRunCallback<ConfirmDislikeAction>())
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .clickable(actionRunCallback<ToggleLikeAction>())
                             ) {
                                 Text(
-                                    text = "MASQUER",
+                                    text = if (isLiked) "♥" else "♡",
                                     style = TextStyle(
-                                        color = ColorProvider(Color.Black),
-                                        fontSize = 10.sp,
+                                        color = ColorProvider(if (isLiked) cmdGreen else textMuted),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                )
+                            }
+
+                            Spacer(modifier = GlanceModifier.width(6.dp))
+
+                            Box(
+                                modifier = GlanceModifier
+                                    .background(pillDark)
+                                    .cornerRadius(8.dp)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .clickable(actionRunCallback<RequestDislikeAction>())
+                            ) {
+                                Text(
+                                    text = "✕",
+                                    style = TextStyle(
+                                        color = ColorProvider(textMuted),
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 )
                             }
                         }
-                    }
-                } else {
-                    // Ligne supérieure : Style actif + Coeur + Dislike
-                    Row(
-                        modifier = GlanceModifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = GlanceModifier
-                                .background(Color(0x2638B05A))
-                                .cornerRadius(6.dp)
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
+
+                        Spacer(modifier = GlanceModifier.height(8.dp))
+
+                        // Pochette + Infos + Contrôles tactiles larges
+                        Row(
+                            modifier = GlanceModifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "> ${activeStyle.uppercase()}",
-                                style = TextStyle(
-                                    color = ColorProvider(cmdGreen),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
+                            val cover = MusicRepository.currentCover
+                            if (cover != null) {
+                                Image(
+                                    provider = ImageProvider(cover),
+                                    contentDescription = "Jaquette",
+                                    modifier = GlanceModifier
+                                        .size(58.dp)
+                                        .cornerRadius(12.dp)
                                 )
-                            )
-                        }
+                            } else {
+                                Box(
+                                    modifier = GlanceModifier
+                                        .size(58.dp)
+                                        .background(Color(0xFF0A0A0A))
+                                        .cornerRadius(12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "YTM",
+                                        style = TextStyle(
+                                            color = ColorProvider(cmdGreen),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    )
+                                }
+                            }
 
-                        Spacer(modifier = GlanceModifier.defaultWeight())
+                            Spacer(modifier = GlanceModifier.width(10.dp))
 
-                        // Bouton Favori (Coeur)
-                        Box(
-                            modifier = GlanceModifier
-                                .background(if (isLiked) Color(0x2638B05A) else chipBg)
-                                .cornerRadius(8.dp)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                .clickable(actionRunCallback<ToggleLikeAction>())
-                        ) {
-                            Text(
-                                text = if (isLiked) "♥" else "♡",
-                                style = TextStyle(
-                                    color = ColorProvider(if (isLiked) cmdGreen else textMuted),
-                                    fontSize = 13.sp
-                                )
-                            )
-                        }
-
-                        Spacer(modifier = GlanceModifier.width(6.dp))
-
-                        // Bouton Dislike (Pouce bas / Exclure)
-                        Box(
-                            modifier = GlanceModifier
-                                .background(chipBg)
-                                .cornerRadius(8.dp)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                .clickable(actionRunCallback<RequestDislikeAction>())
-                        ) {
-                            Text(
-                                text = "👎",
-                                style = TextStyle(
-                                    color = ColorProvider(textMuted),
-                                    fontSize = 11.sp
-                                )
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = GlanceModifier.height(8.dp))
-
-                    // Ligne principale : Jaquette + Titre/Artiste + Contrôles
-                    Row(
-                        modifier = GlanceModifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Pochette carrée 56dp
-                        val cover = MusicRepository.currentCover
-                        if (cover != null) {
-                            Image(
-                                provider = ImageProvider(cover),
-                                contentDescription = "Pochette",
-                                modifier = GlanceModifier
-                                    .size(56.dp)
-                                    .cornerRadius(12.dp)
-                            )
-                        } else {
-                            Box(
-                                modifier = GlanceModifier
-                                    .size(56.dp)
-                                    .background(Color(0xFF0A0A0A))
-                                    .cornerRadius(12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
+                            Column(modifier = GlanceModifier.defaultWeight()) {
                                 Text(
-                                    text = "YTM",
+                                    text = MusicRepository.currentTitle,
+                                    maxLines = 1,
                                     style = TextStyle(
-                                        color = ColorProvider(cmdGreen),
-                                        fontSize = 11.sp,
+                                        color = ColorProvider(textPrimary),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 )
-                            }
-                        }
-
-                        Spacer(modifier = GlanceModifier.width(10.dp))
-
-                        // Titre + Artiste + Boutons de contrôle
-                        Column(modifier = GlanceModifier.defaultWeight()) {
-                            Text(
-                                text = MusicRepository.currentTitle,
-                                maxLines = 1,
-                                style = TextStyle(
-                                    color = ColorProvider(textPrimary),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
+                                Text(
+                                    text = MusicRepository.currentArtist,
+                                    maxLines = 1,
+                                    style = TextStyle(
+                                        color = ColorProvider(textMuted),
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
                                 )
-                            )
-                            Text(
-                                text = MusicRepository.currentArtist,
-                                maxLines = 1,
-                                style = TextStyle(
-                                    color = ColorProvider(textMuted),
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            )
 
-                            Spacer(modifier = GlanceModifier.height(6.dp))
+                                Spacer(modifier = GlanceModifier.height(7.dp))
 
-                            // Contrôles Précédent / Play-Pause / Suivant / Refresh
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                ControlPill("⏮", chipBg, textPrimary, actionRunCallback<PrevAction>())
-                                Spacer(modifier = GlanceModifier.width(6.dp))
-                                ControlPill(
-                                    if (MusicRepository.isPlaying) "⏸" else "▶",
-                                    cmdGreen,
-                                    Color.Black,
-                                    actionRunCallback<PlayPauseAction>()
-                                )
-                                Spacer(modifier = GlanceModifier.width(6.dp))
-                                ControlPill("⏭", chipBg, textPrimary, actionRunCallback<NextAction>())
-                                Spacer(modifier = GlanceModifier.width(6.dp))
-                                ControlPill("↻", chipBg, cmdGreen, actionRunCallback<RefreshSuggestionsAction>())
+                                Row(
+                                    modifier = GlanceModifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    ControlPill("<<", pillDark, textPrimary, actionRunCallback<PrevAction>())
+                                    Spacer(modifier = GlanceModifier.width(6.dp))
+                                    ControlPill(
+                                        if (MusicRepository.isPlaying) "PAUSE" else "PLAY",
+                                        cmdGreen,
+                                        Color.Black,
+                                        actionRunCallback<PlayPauseAction>()
+                                    )
+                                    Spacer(modifier = GlanceModifier.width(6.dp))
+                                    ControlPill(">>", pillDark, textPrimary, actionRunCallback<NextAction>())
+                                    Spacer(modifier = GlanceModifier.width(6.dp))
+                                    ControlPill("↻", pillDark, cmdGreen, actionRunCallback<RefreshSuggestionsAction>())
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = GlanceModifier.height(8.dp))
+            Spacer(modifier = GlanceModifier.height(6.dp))
 
             // ==========================================
-            // BLOC 2 : SUGGESTIONS EN 2 ÉTAPES (STYLE -> POCHETTES)
+            // BLOC 2 : STYLES + 4 POCHETTES (BAS)
             // ==========================================
-            Column(
+            Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .background(cardSurface)
-                    .cornerRadius(20.dp)
-                    .padding(10.dp)
+                    .background(borderSubtle)
+                    .cornerRadius(22.dp)
+                    .padding(1.dp)
             ) {
-                // Étape 1 : Sélecteur de style compact
-                Row(
-                    modifier = GlanceModifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                Column(
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .background(cardSurface)
+                        .cornerRadius(21.dp)
+                        .padding(10.dp)
                 ) {
-                    val shortNames = mapOf(
-                        "Metal" to "METAL",
-                        "Rock classique" to "ROCK",
-                        "Jazz" to "JAZZ",
-                        "Electro" to "ELECTRO",
-                        "Variété française" to "FR"
-                    )
-                    MusicRepository.STYLES.forEach { style ->
-                        val selected = style == activeStyle
-                        Box(
-                            modifier = GlanceModifier
-                                .background(if (selected) cmdGreen else chipBg)
-                                .cornerRadius(10.dp)
-                                .padding(horizontal = 7.dp, vertical = 4.dp)
-                                .clickable(
-                                    actionRunCallback<SelectStyleAction>(
-                                        actionParametersOf(STYLE_KEY to style)
+                    // Sélecteur de style réparti sur toute la largeur (zones tactiles larges)
+                    Row(
+                        modifier = GlanceModifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val shortNames = mapOf(
+                            "Metal" to "METAL",
+                            "Rock classique" to "ROCK",
+                            "Jazz" to "JAZZ",
+                            "Electro" to "ELECTRO",
+                            "Variété française" to "FR"
+                        )
+                        MusicRepository.STYLES.forEachIndexed { idx, style ->
+                            val selected = style == activeStyle
+                            Box(
+                                modifier = GlanceModifier
+                                    .defaultWeight()
+                                    .background(if (selected) cmdGreen else pillDark)
+                                    .cornerRadius(8.dp)
+                                    .padding(vertical = 6.dp)
+                                    .clickable(
+                                        actionRunCallback<SelectStyleAction>(
+                                            actionParametersOf(STYLE_KEY to style)
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = shortNames[style] ?: style,
+                                    maxLines = 1,
+                                    style = TextStyle(
+                                        color = ColorProvider(if (selected) Color.Black else textMuted),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        textAlign = TextAlign.Center
                                     )
                                 )
-                        ) {
-                            Text(
-                                text = shortNames[style] ?: style,
-                                style = TextStyle(
-                                    color = ColorProvider(if (selected) Color.Black else textMuted),
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            )
+                            }
+                            if (idx < MusicRepository.STYLES.lastIndex) {
+                                Spacer(modifier = GlanceModifier.width(4.dp))
+                            }
                         }
-                        Spacer(modifier = GlanceModifier.width(4.dp))
                     }
-                }
 
-                Spacer(modifier = GlanceModifier.height(8.dp))
+                    Spacer(modifier = GlanceModifier.height(8.dp))
 
-                // Étape 2 : 4 pochettes carrées côte à côte sans texte
-                Row(
-                    modifier = GlanceModifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    suggestionsWithArt.take(4).forEach { (track, bmp) ->
-                        Box(
-                            modifier = GlanceModifier
-                                .defaultWeight()
-                                .height(62.dp)
-                                .padding(horizontal = 3.dp)
-                                .clickable(
-                                    actionRunCallback<PlaySuggestionAction>(
-                                        actionParametersOf(VIDEO_ID_KEY to track.videoId)
+                    // 4 pochettes carrées côte à côte
+                    Row(
+                        modifier = GlanceModifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        suggestionsWithArt.take(4).forEachIndexed { idx, (track, bmp) ->
+                            Box(
+                                modifier = GlanceModifier
+                                    .defaultWeight()
+                                    .height(64.dp)
+                                    .clickable(
+                                        actionRunCallback<PlaySuggestionAction>(
+                                            actionParametersOf(VIDEO_ID_KEY to track.videoId)
+                                        )
                                     )
-                                )
-                        ) {
-                            if (bmp != null) {
-                                Image(
-                                    provider = ImageProvider(bmp),
-                                    contentDescription = track.title,
-                                    modifier = GlanceModifier
-                                        .fillMaxSize()
-                                        .cornerRadius(10.dp)
-                                )
-                            } else {
-                                Box(
-                                    modifier = GlanceModifier
-                                        .fillMaxSize()
-                                        .background(chipBg)
-                                        .cornerRadius(10.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "▶",
-                                        style = TextStyle(color = ColorProvider(cmdGreen))
+                            ) {
+                                if (bmp != null) {
+                                    Image(
+                                        provider = ImageProvider(bmp),
+                                        contentDescription = track.title,
+                                        modifier = GlanceModifier
+                                            .fillMaxSize()
+                                            .cornerRadius(10.dp)
                                     )
+                                } else {
+                                    Box(
+                                        modifier = GlanceModifier
+                                            .fillMaxSize()
+                                            .background(pillDark)
+                                            .cornerRadius(10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "▶",
+                                            style = TextStyle(color = ColorProvider(cmdGreen))
+                                        )
+                                    }
                                 }
+                            }
+                            if (idx < 3) {
+                                Spacer(modifier = GlanceModifier.width(6.dp))
                             }
                         }
                     }
@@ -410,7 +441,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
             modifier = GlanceModifier
                 .background(bgColor)
                 .cornerRadius(8.dp)
-                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .padding(horizontal = 9.dp, vertical = 5.dp)
                 .clickable(action),
             contentAlignment = Alignment.Center
         ) {
@@ -418,8 +449,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 text = symbol,
                 style = TextStyle(
                     color = ColorProvider(fgColor),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
                 )
             )
         }
@@ -429,21 +461,42 @@ class YtmGlanceWidget : GlanceAppWidget() {
 val STYLE_KEY = ActionParameters.Key<String>("style_key")
 val VIDEO_ID_KEY = ActionParameters.Key<String>("video_id_key")
 
+// Envoie la commande via MediaController ET via AudioManager (secours universel Samsung)
+private fun dispatchMediaButton(context: Context, keyCode: Int) {
+    val controller = MusicListenerService.getYtmController(context)
+    if (controller != null) {
+        when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> MusicListenerService.togglePlayPause(context)
+            KeyEvent.KEYCODE_MEDIA_NEXT -> controller.transportControls.skipToNext()
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> controller.transportControls.skipToPrevious()
+        }
+    } else {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val now = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+    }
+}
+
 class PlayPauseAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicListenerService.togglePlayPause(context)
+        MusicRepository.isPlaying = !MusicRepository.isPlaying
+        dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
 class NextAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicListenerService.skipNext(context)
+        dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_NEXT)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
 class PrevAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicListenerService.skipPrevious(context)
+        dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
@@ -474,7 +527,7 @@ class ConfirmDislikeAction : ActionCallback {
         val pending = MusicRepository.getPendingDislike(context)
         if (pending != null) {
             MusicRepository.confirmDislike(context, pending)
-            MusicListenerService.skipNext(context)
+            dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_NEXT)
         }
         YtmGlanceWidget().updateAll(context)
     }
@@ -490,6 +543,8 @@ class SelectStyleAction : ActionCallback {
 
 class RefreshSuggestionsAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val style = MusicRepository.getActiveStyle(context)
+        MusicRepository.fetchSuggestionsForStyle(context, style, forceRefresh = true)
         YtmGlanceWidget().updateAll(context)
     }
 }
@@ -509,6 +564,5 @@ class PlaySuggestionAction : ActionCallback {
             }
             context.startActivity(webIntent)
         }
-        YtmGlanceWidget().updateAll(context)
     }
 }
