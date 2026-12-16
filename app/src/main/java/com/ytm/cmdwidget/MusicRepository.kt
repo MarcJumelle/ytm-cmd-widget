@@ -12,8 +12,10 @@ import androidx.palette.graphics.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.regex.Pattern
 
 val Context.dataStore by preferencesDataStore(name = "ytm_cmd_prefs")
@@ -23,13 +25,12 @@ data class TrackSuggestion(
     val title: String,
     val artist: String,
     val style: String,
-    val coverUrl: String = "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
+    val fallbackThumb: String = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 )
 
 object MusicRepository {
     val STYLES = listOf("Metal", "Rock classique", "Jazz", "Electro", "Variété française")
 
-    // Flux RSS YouTube Music officiels / thématiques vérifiés et actifs
     val DEFAULT_PLAYLISTS = mapOf(
         "Metal" to "PLhQCJTkrHOwSX8LUnIMgaTq3chP1tiTut",
         "Rock classique" to "PL3485902CC4FB6C67",
@@ -49,9 +50,8 @@ object MusicRepository {
     var isPlaying: Boolean = false
     var ambientColor: Int = Color.parseColor("#141414")
 
-    // Cache mémoire par style pour un changement de style instantané (0 latence)
     private val stylePoolCache = mutableMapOf<String, List<TrackSuggestion>>()
-    private val bitmapCache = mutableMapOf<String, Bitmap>()
+    private val albumArtCache = mutableMapOf<String, Bitmap>()
 
     fun updateAmbientColorFromBitmap(bitmap: Bitmap?) {
         if (bitmap == null) {
@@ -70,10 +70,8 @@ object MusicRepository {
         ambientColor = Color.rgb(r, g, b)
     }
 
-    suspend fun getActiveStyle(context: Context): String {
-        val prefs = context.dataStore.data.first()
-        return prefs[KEY_ACTIVE_STYLE] ?: "Metal"
-    }
+    suspend fun getActiveStyle(context: Context): String =
+        context.dataStore.data.first()[KEY_ACTIVE_STYLE] ?: "Metal"
 
     suspend fun setActiveStyle(context: Context, style: String) {
         context.dataStore.edit { it[KEY_ACTIVE_STYLE] = style }
@@ -118,12 +116,22 @@ object MusicRepository {
         }
     }
 
+    fun cleanTrackQuery(rawTitle: String, rawArtist: String): String {
+        val cleanTitle = rawTitle
+            .replace(Regex("\\(.*?\\)|\\[.*?\\]"), "")
+            .replace("Official Video", "", ignoreCase = true)
+            .replace("Official Audio", "", ignoreCase = true)
+            .trim()
+        val cleanArtist = rawArtist.replace("- Topic", "").replace("VEVO", "").trim()
+        return if (cleanTitle.contains("-")) cleanTitle else "$cleanArtist $cleanTitle".trim()
+    }
+
     suspend fun fetchSuggestionsForStyle(context: Context, style: String, forceRefresh: Boolean = false): List<TrackSuggestion> =
         withContext(Dispatchers.IO) {
             val disliked = getDislikedIds(context)
             val liked = getLikedIds(context)
 
-            var pool = if (!forceRefresh && stylePoolCache.containsKey(style)) {
+            val pool = if (!forceRefresh && stylePoolCache.containsKey(style)) {
                 stylePoolCache[style]!!
             } else {
                 val playlistId = DEFAULT_PLAYLISTS[style] ?: DEFAULT_PLAYLISTS["Metal"]!!
@@ -171,22 +179,48 @@ object MusicRepository {
             prioritized.take(12).shuffled().take(4)
         }
 
-    suspend fun downloadBitmap(urlString: String): Bitmap? = withContext(Dispatchers.IO) {
-        bitmapCache[urlString]?.let { return@withContext it }
+    suspend fun fetchSquareAlbumArt(track: TrackSuggestion): Bitmap? = withContext(Dispatchers.IO) {
+        val query = cleanTrackQuery(track.title, track.artist)
+        albumArtCache[query]?.let { return@withContext it }
+
         try {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val apiUrl = "https://itunes.apple.com/search?term=$encoded&entity=song&limit=1"
+            val jsonStr = URL(apiUrl).readText()
+            val results = JSONObject(jsonStr).getJSONArray("results")
+            if (results.length() > 0) {
+                val artUrl = results.getJSONObject(0)
+                    .getString("artworkUrl100")
+                    .replace("100x100bb", "300x300bb")
+                val bmp = downloadRawBitmap(artUrl)
+                if (bmp != null) {
+                    albumArtCache[query] = bmp
+                    return@withContext bmp
+                }
+            }
+        } catch (_: Exception) { }
+
+        val raw = downloadRawBitmap(track.fallbackThumb) ?: return@withContext null
+        val size = minOf(raw.width, raw.height)
+        val x = (raw.width - size) / 2
+        val y = (raw.height - size) / 2
+        val square = Bitmap.createBitmap(raw, x, y, size, size)
+        albumArtCache[query] = square
+        square
+    }
+
+    private fun downloadRawBitmap(urlString: String): Bitmap? {
+        return try {
             val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 3500
                 readTimeout = 3500
             }
-            val bmp = BitmapFactory.decodeStream(conn.inputStream)
-            if (bmp != null) bitmapCache[urlString] = bmp
-            bmp
+            BitmapFactory.decodeStream(conn.inputStream)
         } catch (_: Exception) {
             null
         }
     }
 
-    // Secours spécifique par style (jamais mélangé entre genres)
     private fun getFallbackTracksByStyle(style: String): List<TrackSuggestion> = when (style) {
         "Metal" -> listOf(
             TrackSuggestion("E0ozmU9cJDg", "Master of Puppets", "Metallica", style),
