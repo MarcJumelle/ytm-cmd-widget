@@ -1,5 +1,7 @@
 package com.ytm.cmdwidget
 
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -44,6 +46,28 @@ import kotlinx.coroutines.delay
 
 class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = YtmGlanceWidget()
+}
+
+// Fonction identique au bouton "SYNCHRONISER LE WIDGET" de MainActivity,
+// appelée automatiquement à chaque appui sur n'importe quel bouton du widget.
+suspend fun forceFullWidgetSync(context: Context, delayBeforeSyncMs: Long = 0L) {
+    if (delayBeforeSyncMs > 0L) {
+        delay(delayBeforeSyncMs)
+    }
+    MusicListenerService.syncWithActiveMediaSession(context)
+    YtmGlanceWidget().updateAll(context)
+
+    // Envoie un broadcast explicite au lanceur Samsung One UI pour forcer le rafraîchissement visuel
+    val appWidgetManager = AppWidgetManager.getInstance(context)
+    val componentName = ComponentName(context, YtmWidgetReceiver::class.java)
+    val ids = appWidgetManager.getAppWidgetIds(componentName)
+    if (ids.isNotEmpty()) {
+        val updateIntent = Intent(context, YtmWidgetReceiver::class.java).apply {
+            action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+            putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+        }
+        context.sendBroadcast(updateIntent)
+    }
 }
 
 object NothingDotRenderer {
@@ -381,7 +405,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
             Spacer(modifier = GlanceModifier.height(6.dp))
 
             // ==========================================
-            // BLOC 2 : STYLES + 4 POCHETTES (ACTIONS EXPLICITES SAMSUNG)
+            // BLOC 2 : STYLES + 4 POCHETTES (AUTO-SYNC SUR CHAQUE CLIC)
             // ==========================================
             Box(
                 modifier = GlanceModifier
@@ -397,7 +421,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         .cornerRadius(21.dp)
                         .padding(10.dp)
                 ) {
-                    // 5 boutons de style avec classes ActionCallback distinctes
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -415,7 +438,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
                     Spacer(modifier = GlanceModifier.height(8.dp))
 
-                    // 4 pochettes carrées avec classes ActionCallback distinctes
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -552,30 +574,28 @@ class PlayPauseAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.isPlaying = !MusicRepository.isPlaying
         dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context, 150L)
     }
 }
 
 class NextAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_NEXT)
-        delay(500)
-        MusicListenerService.syncWithActiveMediaSession(context)
+        forceFullWidgetSync(context, 550L)
     }
 }
 
 class PrevAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-        delay(500)
-        MusicListenerService.syncWithActiveMediaSession(context)
+        forceFullWidgetSync(context, 550L)
     }
 }
 
 class ToggleLikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.toggleLikeCurrent(context)
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
@@ -583,14 +603,14 @@ class RequestDislikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val key = "${MusicRepository.currentTitle.lowercase()}|${MusicRepository.currentArtist.lowercase()}"
         MusicRepository.setPendingDislike(context, key)
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
 class CancelDislikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setPendingDislike(context, null)
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
@@ -600,45 +620,45 @@ class ConfirmDislikeAction : ActionCallback {
         if (pending != null) {
             MusicRepository.confirmDislike(context, pending)
             dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_NEXT)
-            delay(500)
+            forceFullWidgetSync(context, 550L)
+        } else {
+            forceFullWidgetSync(context)
         }
-        MusicListenerService.syncWithActiveMediaSession(context)
     }
 }
 
-// 5 Actions dédiées par style (évite l'écrasement des PendingIntents sur Samsung One UI)
 class SelectMetalAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setActiveStyle(context, "Metal")
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
 class SelectRockAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setActiveStyle(context, "Rock classique")
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
 class SelectJazzAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setActiveStyle(context, "Jazz")
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
 class SelectElectroAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setActiveStyle(context, "Electro")
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
 class SelectFrAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setActiveStyle(context, "Variété française")
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
@@ -646,11 +666,10 @@ class RefreshSuggestionsAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val style = MusicRepository.getActiveStyle(context)
         MusicRepository.fetchSuggestionsForStyle(context, style, forceRefresh = true)
-        YtmGlanceWidget().updateAll(context)
+        forceFullWidgetSync(context)
     }
 }
 
-// 4 Actions dédiées par pochette
 private suspend fun triggerSlotPlayback(context: Context, index: Int) {
     val track = YtmGlanceWidget.displayedSuggestions.getOrNull(index) ?: return
     val query = MusicRepository.cleanTrackQuery(track.title, track.artist)
@@ -658,8 +677,7 @@ private suspend fun triggerSlotPlayback(context: Context, index: Int) {
     if (controller != null && query.isNotBlank()) {
         try {
             controller.transportControls.playFromSearch(query, Bundle())
-            delay(800)
-            MusicListenerService.syncWithActiveMediaSession(context)
+            forceFullWidgetSync(context, 850L)
             return
         } catch (_: Exception) { }
     }
@@ -670,6 +688,7 @@ private suspend fun triggerSlotPlayback(context: Context, index: Int) {
     try {
         context.startActivity(intent)
     } catch (_: Exception) { }
+    forceFullWidgetSync(context, 1000L)
 }
 
 class PlaySlot0Action : ActionCallback {
