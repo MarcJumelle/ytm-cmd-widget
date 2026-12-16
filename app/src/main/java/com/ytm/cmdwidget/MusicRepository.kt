@@ -12,6 +12,7 @@ import androidx.palette.graphics.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
 import java.net.URL
 import java.util.regex.Pattern
 
@@ -28,12 +29,12 @@ data class TrackSuggestion(
 object MusicRepository {
     val STYLES = listOf("Metal", "Rock classique", "Jazz", "Electro", "Variété française")
 
-    // Playlists publiques YouTube Music par défaut (modifiables dans l'app)
+    // Flux RSS YouTube Music officiels / thématiques vérifiés et actifs
     val DEFAULT_PLAYLISTS = mapOf(
-        "Metal" to "PL9tY0BWXOZFt_6-5p1_g2_oG5n5y4V6v2",
+        "Metal" to "PLhQCJTkrHOwSX8LUnIMgaTq3chP1tiTut",
         "Rock classique" to "PL3485902CC4FB6C67",
         "Jazz" to "PL8F6B0753B2BB128D",
-        "Electro" to "PL4fGSI1pDJn6O1LS0XSdF3RyO0Rq_LDeI",
+        "Electro" to "PLw-VjHDlEOgs658kAHR_LAaILBXb-s6Q5",
         "Variété française" to "PL4fGSI1pDJn50iCQRBwXXUyGjYrMH5Pg1"
     )
 
@@ -42,29 +43,30 @@ object MusicRepository {
     private val KEY_DISLIKED_IDS = stringSetPreferencesKey("disliked_ids")
     private val KEY_PENDING_DISLIKE = stringPreferencesKey("pending_dislike_id")
 
-    // État en lecture temps réel (alimenté par MusicListenerService)
-    var currentTitle: String = "Master of Puppets"
-    var currentArtist: String = "Metallica"
+    var currentTitle: String = "En attente de lecture..."
+    var currentArtist: String = "Ouvre YouTube Music"
     var currentCover: Bitmap? = null
     var isPlaying: Boolean = false
-    var ambientColor: Int = Color.parseColor("#180C0E") // Teinte sombre dynamique
-    var cachedSuggestions: List<TrackSuggestion> = emptyList()
+    var ambientColor: Int = Color.parseColor("#141414")
+
+    // Cache mémoire par style pour un changement de style instantané (0 latence)
+    private val stylePoolCache = mutableMapOf<String, List<TrackSuggestion>>()
+    private val bitmapCache = mutableMapOf<String, Bitmap>()
 
     fun updateAmbientColorFromBitmap(bitmap: Bitmap?) {
         if (bitmap == null) {
-            ambientColor = Color.parseColor("#121212")
+            ambientColor = Color.parseColor("#141414")
             return
         }
         val palette = Palette.from(bitmap).generate()
         val dominant = palette.getDarkVibrantColor(
             palette.getDarkMutedColor(
-                palette.getDominantColor(Color.parseColor("#121212"))
+                palette.getDominantColor(Color.parseColor("#141414"))
             )
         )
-        // Assombrit la teinte à 22% pour conserver le contraste Nothing OS / Terminal CMD
-        val r = (Color.red(dominant) * 0.22f).toInt().coerceIn(10, 48)
-        val g = (Color.green(dominant) * 0.22f).toInt().coerceIn(10, 48)
-        val b = (Color.blue(dominant) * 0.22f).toInt().coerceIn(10, 48)
+        val r = (Color.red(dominant) * 0.25f).toInt().coerceIn(14, 52)
+        val g = (Color.green(dominant) * 0.25f).toInt().coerceIn(14, 52)
+        val b = (Color.blue(dominant) * 0.25f).toInt().coerceIn(14, 52)
         ambientColor = Color.rgb(r, g, b)
     }
 
@@ -112,72 +114,109 @@ object MusicRepository {
             val disliked = prefs[KEY_DISLIKED_IDS]?.toMutableSet() ?: mutableSetOf()
             disliked.add(trackKey)
             prefs[KEY_DISLIKED_IDS] = disliked
-
-            val liked = prefs[KEY_LIKED_IDS]?.toMutableSet() ?: mutableSetOf()
-            liked.remove(trackKey)
-            prefs[KEY_LIKED_IDS] = liked
-
             prefs.remove(KEY_PENDING_DISLIKE)
         }
     }
 
-    suspend fun fetchSuggestionsForStyle(context: Context, style: String): List<TrackSuggestion> =
+    suspend fun fetchSuggestionsForStyle(context: Context, style: String, forceRefresh: Boolean = false): List<TrackSuggestion> =
         withContext(Dispatchers.IO) {
             val disliked = getDislikedIds(context)
             val liked = getLikedIds(context)
-            val playlistId = DEFAULT_PLAYLISTS[style] ?: DEFAULT_PLAYLISTS["Metal"]!!
-            val results = mutableListOf<TrackSuggestion>()
 
-            try {
-                val xml = URL("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId").readText()
-                val entryPattern = Pattern.compile("<entry>(.*?)</entry>", Pattern.DOTALL)
-                val idPattern = Pattern.compile("<yt:videoId>(.*?)</yt:videoId>")
-                val titlePattern = Pattern.compile("<title>(.*?)</title>")
-                val authorPattern = Pattern.compile("<name>(.*?)</name>")
+            var pool = if (!forceRefresh && stylePoolCache.containsKey(style)) {
+                stylePoolCache[style]!!
+            } else {
+                val playlistId = DEFAULT_PLAYLISTS[style] ?: DEFAULT_PLAYLISTS["Metal"]!!
+                val fetched = mutableListOf<TrackSuggestion>()
+                try {
+                    val conn = (URL("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 4000
+                        readTimeout = 4000
+                        setRequestProperty("User-Agent", "Mozilla/5.0")
+                    }
+                    val xml = conn.inputStream.bufferedReader().use { it.readText() }
+                    val entryPattern = Pattern.compile("<entry>(.*?)</entry>", Pattern.DOTALL)
+                    val idPattern = Pattern.compile("<yt:videoId>(.*?)</yt:videoId>")
+                    val titlePattern = Pattern.compile("<title>(.*?)</title>")
+                    val authorPattern = Pattern.compile("<name>(.*?)</name>")
 
-                val matcher = entryPattern.matcher(xml)
-                while (matcher.find()) {
-                    val entry = matcher.group(1) ?: continue
-                    val idM = idPattern.matcher(entry)
-                    val titleM = titlePattern.matcher(entry)
-                    val authorM = authorPattern.matcher(entry)
-                    if (idM.find() && titleM.find()) {
-                        val vId = idM.group(1) ?: continue
-                        val rawTitle = titleM.group(1)?.replace("&amp;", "&")?.replace("&#39;", "'") ?: ""
-                        val author = if (authorM.find()) authorM.group(1) ?: style else style
-                        val key = "${rawTitle.lowercase()}|${author.lowercase()}"
-                        if (!disliked.contains(vId) && !disliked.contains(key)) {
-                            results.add(TrackSuggestion(vId, rawTitle, author, style))
+                    val matcher = entryPattern.matcher(xml)
+                    while (matcher.find()) {
+                        val entry = matcher.group(1) ?: continue
+                        val idM = idPattern.matcher(entry)
+                        val titleM = titlePattern.matcher(entry)
+                        val authorM = authorPattern.matcher(entry)
+                        if (idM.find() && titleM.find()) {
+                            val vId = idM.group(1) ?: continue
+                            val rawTitle = titleM.group(1)?.replace("&amp;", "&")?.replace("&#39;", "'") ?: ""
+                            val author = if (authorM.find()) authorM.group(1) ?: style else style
+                            fetched.add(TrackSuggestion(vId, rawTitle, author, style))
                         }
                     }
-                }
-            } catch (_: Exception) {
-                // Secours hors-ligne si pas de réseau
-                results.addAll(getFallbackTracks(style))
+                } catch (_: Exception) { }
+
+                if (fetched.isEmpty()) fetched.addAll(getFallbackTracksByStyle(style))
+                stylePoolCache[style] = fetched
+                fetched
             }
 
-            // Priorise les morceaux aimés puis mélange pour varier les propositions
-            val prioritized = results.sortedByDescending {
+            val filtered = pool.filter {
+                val key = "${it.title.lowercase()}|${it.artist.lowercase()}"
+                !disliked.contains(it.videoId) && !disliked.contains(key)
+            }
+
+            val prioritized = filtered.sortedByDescending {
                 liked.contains(it.videoId) || liked.contains("${it.title.lowercase()}|${it.artist.lowercase()}")
             }
-            val finalSelection = prioritized.take(10).shuffled().take(4)
-            cachedSuggestions = finalSelection
-            finalSelection
+            prioritized.take(12).shuffled().take(4)
         }
 
     suspend fun downloadBitmap(urlString: String): Bitmap? = withContext(Dispatchers.IO) {
+        bitmapCache[urlString]?.let { return@withContext it }
         try {
-            val stream = URL(urlString).openStream()
-            BitmapFactory.decodeStream(stream)
+            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3500
+                readTimeout = 3500
+            }
+            val bmp = BitmapFactory.decodeStream(conn.inputStream)
+            if (bmp != null) bitmapCache[urlString] = bmp
+            bmp
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun getFallbackTracks(style: String): List<TrackSuggestion> = listOf(
-        TrackSuggestion("E0ozmU9cJDg", "Master of Puppets", "Metallica", style),
-        TrackSuggestion("fJ9rUzIMcZQ", "Bohemian Rhapsody", "Queen", style),
-        TrackSuggestion("zqNTltOGh5c", "So What", "Miles Davis", style),
-        TrackSuggestion("FGBhQbmPwH8", "One More Time", "Daft Punk", style)
-    )
+    // Secours spécifique par style (jamais mélangé entre genres)
+    private fun getFallbackTracksByStyle(style: String): List<TrackSuggestion> = when (style) {
+        "Metal" -> listOf(
+            TrackSuggestion("E0ozmU9cJDg", "Master of Puppets", "Metallica", style),
+            TrackSuggestion("xnKhsTXoKCI", "Painkiller", "Judas Priest", style),
+            TrackSuggestion("delg2p7_f3w", "Fear of the Dark", "Iron Maiden", style),
+            TrackSuggestion("CSvFpBOe8eY", "Chop Suey!", "System Of A Down", style)
+        )
+        "Rock classique" -> listOf(
+            TrackSuggestion("fJ9rUzIMcZQ", "Bohemian Rhapsody", "Queen", style),
+            TrackSuggestion("QkF3oxziUI4", "Stairway to Heaven", "Led Zeppelin", style),
+            TrackSuggestion("1w7OgIMMRc4", "Sweet Child O' Mine", "Guns N' Roses", style),
+            TrackSuggestion("u9Dg-g7t2l4", "Wish You Were Here", "Pink Floyd", style)
+        )
+        "Jazz" -> listOf(
+            TrackSuggestion("zqNTltOGh5c", "So What", "Miles Davis", style),
+            TrackSuggestion("vmDDOFXSgAs", "Take Five", "Dave Brubeck", style),
+            TrackSuggestion("30FTr6G53VU", "Giant Steps", "John Coltrane", style),
+            TrackSuggestion("c5QfXjsoudU", "Autumn Leaves", "Chet Baker", style)
+        )
+        "Electro" -> listOf(
+            TrackSuggestion("FGBhQbmPwH8", "One More Time", "Daft Punk", style),
+            TrackSuggestion("gCYcHz2k5x0", "Animals", "Martin Garrix", style),
+            TrackSuggestion("IcrbM1l_BoI", "Wake Me Up", "Avicii", style),
+            TrackSuggestion("y6120QOlsfU", "Sandstorm", "Darude", style)
+        )
+        else -> listOf(
+            TrackSuggestion("K5KAc5CoCuk", "Dernière Danse", "Indila", style),
+            TrackSuggestion("oiKj0Z_Xnjc", "Papaoutai", "Stromae", style),
+            TrackSuggestion("zYxkezBw82Y", "La Bohème", "Charles Aznavour", style),
+            TrackSuggestion("7-uothzTaaQ", "L'Aventurier", "Indochine", style)
+        )
+    }
 }
