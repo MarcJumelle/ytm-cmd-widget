@@ -20,7 +20,6 @@ import androidx.glance.GlanceModifier
 import androidx.glance.Image
 import androidx.glance.ImageProvider
 import androidx.glance.action.ActionParameters
-import androidx.glance.action.actionParametersOf
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
@@ -37,19 +36,16 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = YtmGlanceWidget()
 }
 
-// Génère un rendu matriciel pointillé authentique style Nothing OS
 object NothingDotRenderer {
     fun renderDotText(text: String, textSizePx: Float, colorInt: Int, maxWidthPx: Int = 520): Bitmap {
         val srcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -90,11 +86,16 @@ object NothingDotRenderer {
 
 class YtmGlanceWidget : GlanceAppWidget() {
 
+    companion object {
+        var displayedSuggestions: List<TrackSuggestion> = emptyList()
+    }
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val activeStyle = MusicRepository.getActiveStyle(context)
         val isLiked = MusicRepository.isCurrentLiked(context)
         val pendingDislike = MusicRepository.getPendingDislike(context)
         val suggestions = MusicRepository.fetchSuggestionsForStyle(context, activeStyle)
+        displayedSuggestions = suggestions
 
         val coverBitmaps = coroutineScope {
             suggestions.map { track ->
@@ -142,15 +143,15 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 modifier = GlanceModifier
                     .fillMaxWidth()
                     .background(borderSubtle)
-                    .cornerRadius(24.dp)
+                    .cornerRadius(22.dp)
                     .padding(1.dp)
             ) {
                 Column(
                     modifier = GlanceModifier
                         .fillMaxWidth()
                         .background(cardSurface)
-                        .cornerRadius(23.dp)
-                        .padding(12.dp)
+                        .cornerRadius(21.dp)
+                        .padding(10.dp)
                 ) {
                     if (pendingDislike != null) {
                         Column(
@@ -158,7 +159,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 .fillMaxWidth()
                                 .background(Color(0xFF0A0A0A))
                                 .cornerRadius(14.dp)
-                                .padding(10.dp),
+                                .padding(8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
@@ -180,7 +181,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     fontFamily = FontFamily.Monospace
                                 )
                             )
-                            Spacer(modifier = GlanceModifier.height(8.dp))
+                            Spacer(modifier = GlanceModifier.height(6.dp))
                             Row(
                                 modifier = GlanceModifier.fillMaxWidth(),
                                 horizontalAlignment = Alignment.CenterHorizontally
@@ -283,7 +284,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                             }
                         }
 
-                        Spacer(modifier = GlanceModifier.height(8.dp))
+                        Spacer(modifier = GlanceModifier.height(6.dp))
 
                         Row(
                             modifier = GlanceModifier.fillMaxWidth(),
@@ -295,15 +296,15 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     provider = ImageProvider(cover),
                                     contentDescription = "Jaquette",
                                     modifier = GlanceModifier
-                                        .size(64.dp)
-                                        .cornerRadius(14.dp)
+                                        .size(58.dp)
+                                        .cornerRadius(12.dp)
                                 )
                             } else {
                                 Box(
                                     modifier = GlanceModifier
-                                        .size(64.dp)
+                                        .size(58.dp)
                                         .background(Color(0xFF0A0A0A))
-                                        .cornerRadius(14.dp),
+                                        .cornerRadius(12.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -318,22 +319,19 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 }
                             }
 
-                            Spacer(modifier = GlanceModifier.width(12.dp))
+                            Spacer(modifier = GlanceModifier.width(10.dp))
 
                             Column(modifier = GlanceModifier.defaultWeight()) {
-                                // Titre rendu en police matricielle Nothing Dot
                                 val dotTitleBmp = NothingDotRenderer.renderDotText(
                                     text = MusicRepository.currentTitle.uppercase(),
-                                    textSizePx = 34f,
+                                    textSizePx = 32f,
                                     colorInt = android.graphics.Color.parseColor("#F5F5F5")
                                 )
                                 Image(
                                     provider = ImageProvider(dotTitleBmp),
                                     contentDescription = MusicRepository.currentTitle,
-                                    modifier = GlanceModifier.height(18.dp)
+                                    modifier = GlanceModifier.height(16.dp)
                                 )
-
-                                Spacer(modifier = GlanceModifier.height(2.dp))
 
                                 Text(
                                     text = MusicRepository.currentArtist,
@@ -345,9 +343,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     )
                                 )
 
-                                Spacer(modifier = GlanceModifier.height(5.dp))
-
-                                // Séparateur pointillé style Nothing OS
                                 Text(
                                     text = "····································",
                                     maxLines = 1,
@@ -358,7 +353,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     )
                                 )
 
-                                Spacer(modifier = GlanceModifier.height(5.dp))
+                                Spacer(modifier = GlanceModifier.height(4.dp))
 
                                 Row(
                                     modifier = GlanceModifier.fillMaxWidth(),
@@ -386,115 +381,124 @@ class YtmGlanceWidget : GlanceAppWidget() {
             Spacer(modifier = GlanceModifier.height(6.dp))
 
             // ==========================================
-            // BLOC 2 : STYLES + 4 POCHETTES CARRÉES (BAS)
+            // BLOC 2 : STYLES + 4 POCHETTES (ACTIONS EXPLICITES SAMSUNG)
             // ==========================================
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
                     .background(borderSubtle)
-                    .cornerRadius(24.dp)
+                    .cornerRadius(22.dp)
                     .padding(1.dp)
             ) {
                 Column(
                     modifier = GlanceModifier
                         .fillMaxWidth()
                         .background(cardSurface)
-                        .cornerRadius(23.dp)
+                        .cornerRadius(21.dp)
                         .padding(10.dp)
                 ) {
+                    // 5 boutons de style avec classes ActionCallback distinctes
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val shortNames = mapOf(
-                            "Metal" to "METAL",
-                            "Rock classique" to "ROCK",
-                            "Jazz" to "JAZZ",
-                            "Electro" to "ELECTRO",
-                            "Variété française" to "FR"
-                        )
-                        MusicRepository.STYLES.forEachIndexed { idx, style ->
-                            val selected = style == activeStyle
-                            Box(
-                                modifier = GlanceModifier
-                                    .defaultWeight()
-                                    .background(if (selected) cmdGreen else pillDark)
-                                    .cornerRadius(8.dp)
-                                    .padding(vertical = 7.dp)
-                                    .clickable(
-                                        actionRunCallback<SelectStyleAction>(
-                                            actionParametersOf(STYLE_KEY to style)
-                                        )
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = shortNames[style] ?: style,
-                                    maxLines = 1,
-                                    style = TextStyle(
-                                        color = ColorProvider(if (selected) Color.Black else textMuted),
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace,
-                                        textAlign = TextAlign.Center
-                                    )
-                                )
-                            }
-                            if (idx < MusicRepository.STYLES.lastIndex) {
-                                Spacer(modifier = GlanceModifier.width(4.dp))
-                            }
-                        }
+                        StyleChip("METAL", activeStyle == "Metal", cmdGreen, pillDark, textMuted, actionRunCallback<SelectMetalAction>())
+                        Spacer(modifier = GlanceModifier.width(4.dp))
+                        StyleChip("ROCK", activeStyle == "Rock classique", cmdGreen, pillDark, textMuted, actionRunCallback<SelectRockAction>())
+                        Spacer(modifier = GlanceModifier.width(4.dp))
+                        StyleChip("JAZZ", activeStyle == "Jazz", cmdGreen, pillDark, textMuted, actionRunCallback<SelectJazzAction>())
+                        Spacer(modifier = GlanceModifier.width(4.dp))
+                        StyleChip("ELECTRO", activeStyle == "Electro", cmdGreen, pillDark, textMuted, actionRunCallback<SelectElectroAction>())
+                        Spacer(modifier = GlanceModifier.width(4.dp))
+                        StyleChip("FR", activeStyle == "Variété française", cmdGreen, pillDark, textMuted, actionRunCallback<SelectFrAction>())
                     }
 
                     Spacer(modifier = GlanceModifier.height(8.dp))
 
+                    // 4 pochettes carrées avec classes ActionCallback distinctes
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        suggestionsWithArt.take(4).forEachIndexed { idx, (track, bmp) ->
-                            val query = MusicRepository.cleanTrackQuery(track.title, track.artist)
-                            Box(
-                                modifier = GlanceModifier
-                                    .size(72.dp)
-                                    .clickable(
-                                        actionRunCallback<PlaySuggestionAction>(
-                                            actionParametersOf(
-                                                VIDEO_ID_KEY to track.videoId,
-                                                QUERY_KEY to query
-                                            )
-                                        )
-                                    )
-                            ) {
-                                if (bmp != null) {
-                                    Image(
-                                        provider = ImageProvider(bmp),
-                                        contentDescription = track.title,
-                                        modifier = GlanceModifier
-                                            .fillMaxSize()
-                                            .cornerRadius(12.dp)
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = GlanceModifier
-                                            .fillMaxSize()
-                                            .background(pillDark)
-                                            .cornerRadius(12.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "▶",
-                                            style = TextStyle(color = ColorProvider(cmdGreen))
-                                        )
-                                    }
-                                }
-                            }
-                            if (idx < 3) {
-                                Spacer(modifier = GlanceModifier.defaultWeight())
-                            }
-                        }
+                        CoverSlot(suggestionsWithArt.getOrNull(0), pillDark, cmdGreen, actionRunCallback<PlaySlot0Action>())
+                        Spacer(modifier = GlanceModifier.defaultWeight())
+                        CoverSlot(suggestionsWithArt.getOrNull(1), pillDark, cmdGreen, actionRunCallback<PlaySlot1Action>())
+                        Spacer(modifier = GlanceModifier.defaultWeight())
+                        CoverSlot(suggestionsWithArt.getOrNull(2), pillDark, cmdGreen, actionRunCallback<PlaySlot2Action>())
+                        Spacer(modifier = GlanceModifier.defaultWeight())
+                        CoverSlot(suggestionsWithArt.getOrNull(3), pillDark, cmdGreen, actionRunCallback<PlaySlot3Action>())
                     }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun RowScope.StyleChip(
+        label: String,
+        selected: Boolean,
+        cmdGreen: Color,
+        pillDark: Color,
+        textMuted: Color,
+        action: androidx.glance.action.Action
+    ) {
+        Box(
+            modifier = GlanceModifier
+                .defaultWeight()
+                .background(if (selected) cmdGreen else pillDark)
+                .cornerRadius(8.dp)
+                .padding(vertical = 8.dp)
+                .clickable(action),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                maxLines = 1,
+                style = TextStyle(
+                    color = ColorProvider(if (selected) Color.Black else textMuted),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center
+                )
+            )
+        }
+    }
+
+    @Composable
+    private fun CoverSlot(
+        item: Pair<TrackSuggestion, Bitmap?>?,
+        pillDark: Color,
+        cmdGreen: Color,
+        action: androidx.glance.action.Action
+    ) {
+        val bmp = item?.second
+        Box(
+            modifier = GlanceModifier
+                .size(66.dp)
+                .clickable(action)
+        ) {
+            if (bmp != null) {
+                Image(
+                    provider = ImageProvider(bmp),
+                    contentDescription = item?.first?.title ?: "Morceau",
+                    modifier = GlanceModifier
+                        .fillMaxSize()
+                        .cornerRadius(12.dp)
+                )
+            } else {
+                Box(
+                    modifier = GlanceModifier
+                        .fillMaxSize()
+                        .background(pillDark)
+                        .cornerRadius(12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "▶",
+                        style = TextStyle(color = ColorProvider(cmdGreen))
+                    )
                 }
             }
         }
@@ -527,10 +531,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
         }
     }
 }
-
-val STYLE_KEY = ActionParameters.Key<String>("style_key")
-val VIDEO_ID_KEY = ActionParameters.Key<String>("video_id_key")
-val QUERY_KEY = ActionParameters.Key<String>("query_key")
 
 private fun dispatchMediaButton(context: Context, keyCode: Int) {
     val controller = MusicListenerService.getYtmController(context)
@@ -606,11 +606,38 @@ class ConfirmDislikeAction : ActionCallback {
     }
 }
 
-class SelectStyleAction : ActionCallback {
+// 5 Actions dédiées par style (évite l'écrasement des PendingIntents sur Samsung One UI)
+class SelectMetalAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        val style = parameters[STYLE_KEY] ?: return
-        MusicRepository.setActiveStyle(context, style)
-        // Force le rafraîchissement global Samsung One UI immédiatement
+        MusicRepository.setActiveStyle(context, "Metal")
+        YtmGlanceWidget().updateAll(context)
+    }
+}
+
+class SelectRockAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        MusicRepository.setActiveStyle(context, "Rock classique")
+        YtmGlanceWidget().updateAll(context)
+    }
+}
+
+class SelectJazzAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        MusicRepository.setActiveStyle(context, "Jazz")
+        YtmGlanceWidget().updateAll(context)
+    }
+}
+
+class SelectElectroAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        MusicRepository.setActiveStyle(context, "Electro")
+        YtmGlanceWidget().updateAll(context)
+    }
+}
+
+class SelectFrAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        MusicRepository.setActiveStyle(context, "Variété française")
         YtmGlanceWidget().updateAll(context)
     }
 }
@@ -623,27 +650,48 @@ class RefreshSuggestionsAction : ActionCallback {
     }
 }
 
-class PlaySuggestionAction : ActionCallback {
-    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        val query = parameters[QUERY_KEY] ?: ""
-        val videoId = parameters[VIDEO_ID_KEY] ?: return
-
-        val controller = MusicListenerService.getYtmController(context)
-        if (controller != null && query.isNotBlank()) {
-            try {
-                controller.transportControls.playFromSearch(query, Bundle())
-                delay(800)
-                MusicListenerService.syncWithActiveMediaSession(context)
-                return
-            } catch (_: Exception) { }
-        }
-
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/watch?v=$videoId")).apply {
-            setPackage("com.google.android.apps.youtube.music")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
+// 4 Actions dédiées par pochette
+private suspend fun triggerSlotPlayback(context: Context, index: Int) {
+    val track = YtmGlanceWidget.displayedSuggestions.getOrNull(index) ?: return
+    val query = MusicRepository.cleanTrackQuery(track.title, track.artist)
+    val controller = MusicListenerService.getYtmController(context)
+    if (controller != null && query.isNotBlank()) {
         try {
-            context.startActivity(intent)
+            controller.transportControls.playFromSearch(query, Bundle())
+            delay(800)
+            MusicListenerService.syncWithActiveMediaSession(context)
+            return
         } catch (_: Exception) { }
+    }
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/watch?v=${track.videoId}")).apply {
+        setPackage("com.google.android.apps.youtube.music")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: Exception) { }
+}
+
+class PlaySlot0Action : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        triggerSlotPlayback(context, 0)
+    }
+}
+
+class PlaySlot1Action : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        triggerSlotPlayback(context, 1)
+    }
+}
+
+class PlaySlot2Action : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        triggerSlotPlayback(context, 2)
+    }
+}
+
+class PlaySlot3Action : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        triggerSlotPlayback(context, 3)
     }
 }
