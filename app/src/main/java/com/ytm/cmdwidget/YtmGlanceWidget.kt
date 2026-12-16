@@ -1,7 +1,5 @@
 package com.ytm.cmdwidget
 
-import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -10,7 +8,6 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.media.AudioManager
 import android.net.Uri
-import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.compose.runtime.Composable
@@ -46,28 +43,6 @@ import kotlinx.coroutines.delay
 
 class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = YtmGlanceWidget()
-}
-
-// Fonction identique au bouton "SYNCHRONISER LE WIDGET" de MainActivity,
-// appelée automatiquement à chaque appui sur n'importe quel bouton du widget.
-suspend fun forceFullWidgetSync(context: Context, delayBeforeSyncMs: Long = 0L) {
-    if (delayBeforeSyncMs > 0L) {
-        delay(delayBeforeSyncMs)
-    }
-    MusicListenerService.syncWithActiveMediaSession(context)
-    YtmGlanceWidget().updateAll(context)
-
-    // Envoie un broadcast explicite au lanceur Samsung One UI pour forcer le rafraîchissement visuel
-    val appWidgetManager = AppWidgetManager.getInstance(context)
-    val componentName = ComponentName(context, YtmWidgetReceiver::class.java)
-    val ids = appWidgetManager.getAppWidgetIds(componentName)
-    if (ids.isNotEmpty()) {
-        val updateIntent = Intent(context, YtmWidgetReceiver::class.java).apply {
-            action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
-            putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
-        }
-        context.sendBroadcast(updateIntent)
-    }
 }
 
 object NothingDotRenderer {
@@ -110,21 +85,21 @@ object NothingDotRenderer {
 
 class YtmGlanceWidget : GlanceAppWidget() {
 
-    companion object {
-        var displayedSuggestions: List<TrackSuggestion> = emptyList()
-    }
-
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val activeStyle = MusicRepository.getActiveStyle(context)
         val isLiked = MusicRepository.isCurrentLiked(context)
         val pendingDislike = MusicRepository.getPendingDislike(context)
-        val suggestions = MusicRepository.fetchSuggestionsForStyle(context, activeStyle)
-        displayedSuggestions = suggestions
+
+        // Relit les suggestions déjà enregistrées pour ce style (ne retire JAMAIS au hasard tout seul)
+        var suggestions = MusicRepository.getDisplayedSlots(context, activeStyle)
+        if (suggestions.isEmpty()) {
+            suggestions = MusicRepository.generateAndSaveSuggestions(context, activeStyle, forceNetwork = false)
+        }
 
         val coverBitmaps = coroutineScope {
             suggestions.map { track ->
                 async(Dispatchers.IO) {
-                    track to MusicRepository.fetchSquareAlbumArt(track)
+                    track to MusicRepository.getOrFetchSquareAlbumArt(context, track)
                 }
             }.awaitAll()
         }
@@ -405,7 +380,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
             Spacer(modifier = GlanceModifier.height(6.dp))
 
             // ==========================================
-            // BLOC 2 : STYLES + 4 POCHETTES (AUTO-SYNC SUR CHAQUE CLIC)
+            // BLOC 2 : STYLES + 4 POCHETTES
             // ==========================================
             Box(
                 modifier = GlanceModifier
@@ -574,28 +549,32 @@ class PlayPauseAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.isPlaying = !MusicRepository.isPlaying
         dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-        forceFullWidgetSync(context, 150L)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
 class NextAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_NEXT)
-        forceFullWidgetSync(context, 550L)
+        delay(550)
+        MusicListenerService.syncWithActiveMediaSession(context)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
 class PrevAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-        forceFullWidgetSync(context, 550L)
+        delay(550)
+        MusicListenerService.syncWithActiveMediaSession(context)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
 class ToggleLikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.toggleLikeCurrent(context)
-        forceFullWidgetSync(context)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
@@ -603,14 +582,14 @@ class RequestDislikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val key = "${MusicRepository.currentTitle.lowercase()}|${MusicRepository.currentArtist.lowercase()}"
         MusicRepository.setPendingDislike(context, key)
-        forceFullWidgetSync(context)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
 class CancelDislikeAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         MusicRepository.setPendingDislike(context, null)
-        forceFullWidgetSync(context)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
@@ -620,75 +599,77 @@ class ConfirmDislikeAction : ActionCallback {
         if (pending != null) {
             MusicRepository.confirmDislike(context, pending)
             dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_NEXT)
-            forceFullWidgetSync(context, 550L)
-        } else {
-            forceFullWidgetSync(context)
+            delay(550)
         }
+        MusicListenerService.syncWithActiveMediaSession(context)
+        YtmGlanceWidget().updateAll(context)
     }
+}
+
+private suspend fun switchStyleAndUpdate(context: Context, newStyle: String) {
+    MusicRepository.setActiveStyle(context, newStyle)
+    MusicRepository.generateAndSaveSuggestions(context, newStyle, forceNetwork = false)
+    YtmGlanceWidget().updateAll(context)
 }
 
 class SelectMetalAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicRepository.setActiveStyle(context, "Metal")
-        forceFullWidgetSync(context)
+        switchStyleAndUpdate(context, "Metal")
     }
 }
 
 class SelectRockAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicRepository.setActiveStyle(context, "Rock classique")
-        forceFullWidgetSync(context)
+        switchStyleAndUpdate(context, "Rock classique")
     }
 }
 
 class SelectJazzAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicRepository.setActiveStyle(context, "Jazz")
-        forceFullWidgetSync(context)
+        switchStyleAndUpdate(context, "Jazz")
     }
 }
 
 class SelectElectroAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicRepository.setActiveStyle(context, "Electro")
-        forceFullWidgetSync(context)
+        switchStyleAndUpdate(context, "Electro")
     }
 }
 
 class SelectFrAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        MusicRepository.setActiveStyle(context, "Variété française")
-        forceFullWidgetSync(context)
+        switchStyleAndUpdate(context, "Variété française")
     }
 }
 
 class RefreshSuggestionsAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val style = MusicRepository.getActiveStyle(context)
-        MusicRepository.fetchSuggestionsForStyle(context, style, forceRefresh = true)
-        forceFullWidgetSync(context)
+        MusicRepository.generateAndSaveSuggestions(context, style, forceNetwork = true)
+        YtmGlanceWidget().updateAll(context)
     }
 }
 
+// Lit le slot persistant sur disque (ne dépend plus jamais d'une variable RAM volatile)
 private suspend fun triggerSlotPlayback(context: Context, index: Int) {
-    val track = YtmGlanceWidget.displayedSuggestions.getOrNull(index) ?: return
-    val query = MusicRepository.cleanTrackQuery(track.title, track.artist)
-    val controller = MusicListenerService.getYtmController(context)
-    if (controller != null && query.isNotBlank()) {
-        try {
-            controller.transportControls.playFromSearch(query, Bundle())
-            forceFullWidgetSync(context, 850L)
-            return
-        } catch (_: Exception) { }
-    }
+    val activeStyle = MusicRepository.getActiveStyle(context)
+    val savedSlots = MusicRepository.getDisplayedSlots(context, activeStyle)
+    val track = savedSlots.getOrNull(index)
+        ?: MusicRepository.getFallbackTracksByStyle(activeStyle).getOrNull(index)
+        ?: return
+
     val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/watch?v=${track.videoId}")).apply {
         setPackage("com.google.android.apps.youtube.music")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     }
     try {
         context.startActivity(intent)
-    } catch (_: Exception) { }
-    forceFullWidgetSync(context, 1000L)
+    } catch (_: Exception) {
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/watch?v=${track.videoId}")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(fallbackIntent)
+    }
 }
 
 class PlaySlot0Action : ActionCallback {
