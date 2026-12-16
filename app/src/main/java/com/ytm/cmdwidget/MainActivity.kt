@@ -19,7 +19,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.glance.appwidget.updateAll
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -33,9 +32,8 @@ class MainActivity : ComponentActivity() {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 },
                 onForceSync = {
-                    MusicListenerService.syncWithActiveMediaSession(this)
                     CoroutineScope(Dispatchers.IO).launch {
-                        YtmGlanceWidget().updateAll(this@MainActivity)
+                        forceFullWidgetSync(this@MainActivity)
                     }
                 }
             )
