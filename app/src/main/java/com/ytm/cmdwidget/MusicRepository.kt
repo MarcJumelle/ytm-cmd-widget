@@ -161,7 +161,7 @@ object MusicRepository {
     suspend fun toggleLikeCurrent(context: Context) {
         val snap = loadPlaybackSnapshot(context)
         if (snap.title == "En attente de lecture...") return
-        val trackKey = "${snap.title.lowercase()}\vert{}${snap.artist.lowercase()}"
+        val trackKey = "${snap.title.lowercase()}|${snap.artist.lowercase()}"
         context.dataStore.edit { prefs ->
             val current = prefs[KEY_LIKED_IDS]?.toMutableSet() ?: mutableSetOf()
             if (current.contains(trackKey)) current.remove(trackKey) else current.add(trackKey)
@@ -171,7 +171,7 @@ object MusicRepository {
 
     suspend fun isCurrentLiked(context: Context): Boolean {
         val snap = loadPlaybackSnapshot(context)
-        val trackKey = "${snap.title.lowercase()}\vert{}${snap.artist.lowercase()}"
+        val trackKey = "${snap.title.lowercase()}|${snap.artist.lowercase()}"
         return getLikedIds(context).contains(trackKey)
     }
 
@@ -340,12 +340,12 @@ object MusicRepository {
         }
 
         val filtered = pool.filter {
-            val key = "${it.title.lowercase()}\vert{}${it.artist.lowercase()}"
+            val key = "${it.title.lowercase()}|${it.artist.lowercase()}"
             !disliked.contains(it.videoId) && !disliked.contains(key)
         }.ifEmpty { getFallbackTracksByStyle(style) }
 
         val prioritized = filtered.sortedByDescending {
-            liked.contains(it.videoId) || liked.contains("${it.title.lowercase()}\vert{}${it.artist.lowercase()}")
+            liked.contains(it.videoId) || liked.contains("${it.title.lowercase()}|${it.artist.lowercase()}")
         }
         val selected = prioritized.take(12).shuffled().take(4)
         saveDisplayedSlots(context, selected)
