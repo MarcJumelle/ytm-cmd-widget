@@ -57,7 +57,7 @@ object NothingDotRenderer {
     private var cachedKey: String = ""
     private var cachedBitmap: Bitmap? = null
 
-    fun getOrRenderDotText(text: String, textSizePx: Float, colorInt: Int, maxWidthPx: Int = 520): Bitmap {
+    fun getOrRenderDotText(text: String, textSizePx: Float, colorInt: Int, maxWidthPx: Int = 560): Bitmap {
         val key = "$text|$textSizePx|$colorInt|$maxWidthPx"
         cachedBitmap?.let { bmp ->
             if (cachedKey == key && !bmp.isRecycled) return bmp
@@ -70,7 +70,7 @@ object NothingDotRenderer {
         }
         val ellipsized = TextUtils.ellipsize(text, srcPaint, maxWidthPx.toFloat(), TextUtils.TruncateAt.END).toString()
         val rawW = srcPaint.measureText(ellipsized).toInt().coerceIn(20, maxWidthPx)
-        val rawH = (textSizePx * 1.35f).toInt().coerceAtLeast(24)
+        val rawH = (textSizePx * 1.35f).toInt().coerceAtLeast(28)
 
         val srcBmp = Bitmap.createBitmap(rawW, rawH, Bitmap.Config.ARGB_8888)
         Canvas(srcBmp).drawText(ellipsized, 0f, textSizePx, srcPaint)
@@ -82,8 +82,9 @@ object NothingDotRenderer {
             style = Paint.Style.FILL
         }
 
-        val step = (textSizePx / 9f).toInt().coerceIn(3, 5)
-        val radius = step * 0.38f
+        // Points bien séparés pour un rendu matriciel net sur Samsung One UI
+        val step = (textSizePx / 7f).toInt().coerceIn(5, 6)
+        val radius = step * 0.34f
 
         for (y in 0 until rawH step step) {
             for (x in 0 until rawW step step) {
@@ -139,7 +140,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
         val dotTitleBmp = NothingDotRenderer.getOrRenderDotText(
             text = snapshot.title.uppercase(),
-            textSizePx = 32f,
+            textSizePx = 42f,
             colorInt = android.graphics.Color.parseColor("#F5F5F5")
         )
 
@@ -149,10 +150,12 @@ class YtmGlanceWidget : GlanceAppWidget() {
         provideContent {
             val prefs = currentState<Preferences>()
             val reactiveStyle = prefs[GLANCE_STYLE_KEY] ?: activeStyle
+            val renderTick = prefs[GLANCE_TICK_KEY] ?: "0"
 
             WidgetContent(
                 snapshot = snapshot,
                 activeStyle = reactiveStyle,
+                renderTick = renderTick,
                 dotTitleBmp = dotTitleBmp,
                 isLiked = isLiked,
                 pendingDislike = pendingDislike,
@@ -165,6 +168,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
     private fun WidgetContent(
         snapshot: PlaybackSnapshot,
         activeStyle: String,
+        renderTick: String,
         dotTitleBmp: Bitmap,
         isLiked: Boolean,
         pendingDislike: String?,
@@ -184,7 +188,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 .wrapContentHeight()
                 .background(Color.Transparent)
         ) {
-            // BLOC 1 : LECTEUR NOTHING OS / CMD
+            // ==========================================
+            // BLOC 1 : LECTEUR NOTHING OS / CMD (HAUT)
+            // ==========================================
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -197,7 +203,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         .fillMaxWidth()
                         .background(cardSurface)
                         .cornerRadius(21.dp)
-                        .padding(8.dp)
+                        .padding(10.dp)
                 ) {
                     if (pendingDislike != null) {
                         Column(
@@ -338,7 +344,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         ) {
                             Box(
                                 modifier = GlanceModifier
-                                    .size(58.dp)
+                                    .size(62.dp)
                                     .background(if (snapshot.isPlaying) cmdGreen else Color.Transparent)
                                     .cornerRadius(13.dp)
                                     .padding(1.dp)
@@ -346,7 +352,8 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 if (snapshot.cover != null) {
                                     Image(
                                         provider = ImageProvider(snapshot.cover),
-                                        contentDescription = "Jaquette",
+                                        contentDescription = "Jaquette_${snapshot.title}",
+                                        contentScale = ContentScale.Crop,
                                         modifier = GlanceModifier
                                             .fillMaxSize()
                                             .cornerRadius(12.dp)
@@ -378,7 +385,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 Image(
                                     provider = ImageProvider(dotTitleBmp),
                                     contentDescription = snapshot.title,
-                                    modifier = GlanceModifier.height(16.dp)
+                                    modifier = GlanceModifier.height(18.dp)
                                 )
 
                                 Text(
@@ -392,33 +399,33 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 )
 
                                 Text(
-                                    text = "····················",
+                                    text = "············································",
                                     maxLines = 1,
                                     style = TextStyle(
                                         color = ColorProvider(cmdGreen),
-                                        fontSize = 9.sp,
+                                        fontSize = 10.sp,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 )
 
-                                Spacer(modifier = GlanceModifier.height(4.dp))
+                                Spacer(modifier = GlanceModifier.height(5.dp))
 
                                 Row(
                                     modifier = GlanceModifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     ControlPill("<<", pillDark, textPrimary, actionRunCallback<PrevAction>())
-                                    Spacer(modifier = GlanceModifier.width(6.dp))
+                                    Spacer(modifier = GlanceModifier.width(8.dp))
                                     ControlPill(
                                         if (snapshot.isPlaying) "PAUSE" else "PLAY",
                                         cmdGreen,
                                         Color.Black,
                                         actionRunCallback<PlayPauseAction>()
                                     )
-                                    Spacer(modifier = GlanceModifier.width(6.dp))
+                                    Spacer(modifier = GlanceModifier.width(8.dp))
                                     ControlPill(">>", pillDark, textPrimary, actionRunCallback<NextAction>())
-                                    Spacer(modifier = GlanceModifier.width(6.dp))
-                                    ControlPill("↻", pillDark, cmdGreen, actionRunCallback<RefreshSuggestionsAction>())
+                                    Spacer(modifier = GlanceModifier.defaultWeight())
+                                    ControlPill("↻", pillDark, cmdGreen, actionRunCallback<RefreshSuggestionsAction>(), fontSizeSp = 12)
                                 }
                             }
                         }
@@ -428,7 +435,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
             Spacer(modifier = GlanceModifier.height(6.dp))
 
-            // BLOC 2 : STYLES + 4 POCHETTES
+            // ==========================================
+            // BLOC 2 : STYLES + 4 POCHETTES (BAS)
+            // ==========================================
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -441,7 +450,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         .fillMaxWidth()
                         .background(cardSurface)
                         .cornerRadius(21.dp)
-                        .padding(8.dp)
+                        .padding(10.dp)
                 ) {
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
@@ -458,20 +467,20 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         StyleChip("FR", activeStyle == "Variété française", cmdGreen, pillDark, textMuted, actionRunCallback<SelectFrAction>())
                     }
 
-                    Spacer(modifier = GlanceModifier.height(6.dp))
+                    Spacer(modifier = GlanceModifier.height(8.dp))
 
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CoverSlot(suggestionsWithArt.getOrNull(0), pillDark, cmdGreen, actionRunCallback<PlaySlot0Action>())
+                        CoverSlot(suggestionsWithArt.getOrNull(0), renderTick, pillDark, cmdGreen, actionRunCallback<PlaySlot0Action>())
                         Spacer(modifier = GlanceModifier.defaultWeight())
-                        CoverSlot(suggestionsWithArt.getOrNull(1), pillDark, cmdGreen, actionRunCallback<PlaySlot1Action>())
+                        CoverSlot(suggestionsWithArt.getOrNull(1), renderTick, pillDark, cmdGreen, actionRunCallback<PlaySlot1Action>())
                         Spacer(modifier = GlanceModifier.defaultWeight())
-                        CoverSlot(suggestionsWithArt.getOrNull(2), pillDark, cmdGreen, actionRunCallback<PlaySlot2Action>())
+                        CoverSlot(suggestionsWithArt.getOrNull(2), renderTick, pillDark, cmdGreen, actionRunCallback<PlaySlot2Action>())
                         Spacer(modifier = GlanceModifier.defaultWeight())
-                        CoverSlot(suggestionsWithArt.getOrNull(3), pillDark, cmdGreen, actionRunCallback<PlaySlot3Action>())
+                        CoverSlot(suggestionsWithArt.getOrNull(3), renderTick, pillDark, cmdGreen, actionRunCallback<PlaySlot3Action>())
                     }
                 }
             }
@@ -513,20 +522,23 @@ class YtmGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun CoverSlot(
         item: Pair<TrackSuggestion, Bitmap?>?,
+        renderTick: String,
         pillDark: Color,
         cmdGreen: Color,
         action: androidx.glance.action.Action
     ) {
         val bmp = item?.second
+        val cacheKey = "${item?.first?.videoId ?: "empty"}_$renderTick"
         Box(
             modifier = GlanceModifier
-                .size(60.dp)
+                .size(64.dp)
                 .clickable(action)
         ) {
             if (bmp != null) {
                 Image(
                     provider = ImageProvider(bmp),
-                    contentDescription = item?.first?.title ?: "Morceau",
+                    contentDescription = cacheKey,
+                    contentScale = ContentScale.Crop,
                     modifier = GlanceModifier
                         .fillMaxSize()
                         .cornerRadius(12.dp)
@@ -553,13 +565,14 @@ class YtmGlanceWidget : GlanceAppWidget() {
         symbol: String,
         bgColor: Color,
         fgColor: Color,
-        action: androidx.glance.action.Action
+        action: androidx.glance.action.Action,
+        fontSizeSp: Int = 10
     ) {
         Box(
             modifier = GlanceModifier
                 .background(bgColor)
                 .cornerRadius(8.dp)
-                .padding(horizontal = 9.dp, vertical = 5.dp)
+                .padding(horizontal = 11.dp, vertical = 5.dp)
                 .clickable(action),
             contentAlignment = Alignment.Center
         ) {
@@ -567,7 +580,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 text = symbol,
                 style = TextStyle(
                     color = ColorProvider(fgColor),
-                    fontSize = 10.sp,
+                    fontSize = fontSizeSp.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
@@ -666,15 +679,6 @@ private suspend fun switchStyleAndUpdate(
     val tracks = MusicRepository.generateAndSaveSuggestions(context, newStyle, forceNetwork = forceNetwork)
     val json = MusicRepository.serializeTracksToJson(tracks.take(4))
 
-    updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
-        prefs.toMutablePreferences().apply {
-            this[YtmGlanceWidget.GLANCE_STYLE_KEY] = newStyle
-            this[YtmGlanceWidget.GLANCE_SLOTS_KEY] = json
-            this[YtmGlanceWidget.GLANCE_TICK_KEY] = System.currentTimeMillis().toString()
-        }
-    }
-    YtmGlanceWidget().update(context, glanceId)
-
     coroutineScope {
         tracks.take(4).map { track ->
             async(Dispatchers.IO) {
@@ -682,8 +686,11 @@ private suspend fun switchStyleAndUpdate(
             }
         }.awaitAll()
     }
+
     updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
         prefs.toMutablePreferences().apply {
+            this[YtmGlanceWidget.GLANCE_STYLE_KEY] = newStyle
+            this[YtmGlanceWidget.GLANCE_SLOTS_KEY] = json
             this[YtmGlanceWidget.GLANCE_TICK_KEY] = System.currentTimeMillis().toString()
         }
     }
