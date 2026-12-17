@@ -16,69 +16,83 @@ import kotlinx.coroutines.launch
 
 class MusicListenerService : NotificationListenerService() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        syncWithActiveMediaSession(applicationContext)
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn?.packageName == "com.google.android.apps.youtube.music") {
-            syncWithActiveMediaSession(this)
+        if (sbn?.packageName == YTM_PACKAGE) {
+            syncWithActiveMediaSession(applicationContext)
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn?.packageName == YTM_PACKAGE) {
+            serviceScope.launch {
+                val snap = MusicRepository.loadPlaybackSnapshot(applicationContext)
+                MusicRepository.savePlaybackState(
+                    context = applicationContext,
+                    title = snap.title,
+                    artist = snap.artist,
+                    playing = false,
+                    cover = snap.cover
+                )
+                YtmGlanceWidget().updateAll(applicationContext)
+            }
         }
     }
 
     companion object {
+        const val YTM_PACKAGE = "com.google.android.apps.youtube.music"
+        private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         fun getYtmController(context: Context): MediaController? {
             return try {
                 val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
                 val component = ComponentName(context, MusicListenerService::class.java)
                 val sessions = manager.getActiveSessions(component)
-                sessions.firstOrNull { it.packageName == "com.google.android.apps.youtube.music" }
-                    ?: sessions.firstOrNull()
+                sessions.firstOrNull { it.packageName == YTM_PACKAGE }
             } catch (_: Exception) {
                 null
             }
         }
 
-        fun syncWithActiveMediaSession(context: Context) {
-            val controller = getYtmController(context) ?: return
-            val metadata = controller.metadata
-            val state = controller.playbackState
-
-            metadata?.let {
-                MusicRepository.currentTitle =
-                    it.getString(MediaMetadata.METADATA_KEY_TITLE) ?: MusicRepository.currentTitle
-                MusicRepository.currentArtist =
-                    it.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: MusicRepository.currentArtist
-                val art = it.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                    ?: it.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                if (art != null) {
-                    MusicRepository.currentCover = art
-                    MusicRepository.updateAmbientColorFromBitmap(art)
-                }
-            }
-            MusicRepository.isPlaying = (state?.state == PlaybackState.STATE_PLAYING)
-
-            CoroutineScope(Dispatchers.IO).launch {
-                YtmGlanceWidget().updateAll(context)
-            }
-        }
-
         fun togglePlayPause(context: Context) {
             val controller = getYtmController(context) ?: return
-            if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
+            val state = controller.playbackState?.state
+            if (state == PlaybackState.STATE_PLAYING) {
                 controller.transportControls.pause()
-                MusicRepository.isPlaying = false
             } else {
                 controller.transportControls.play()
-                MusicRepository.isPlaying = true
             }
-            CoroutineScope(Dispatchers.IO).launch { YtmGlanceWidget().updateAll(context) }
         }
 
-        fun skipNext(context: Context) {
-            getYtmController(context)?.transportControls?.skipToNext()
-        }
+        fun syncWithActiveMediaSession(context: Context) {
+            val controller = getYtmController(context) ?: return
+            val meta = controller.metadata
+            val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                ?: return
+            val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: ""
+            val cover = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            val playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING
 
-        fun skipPrevious(context: Context) {
-            getYtmController(context)?.transportControls?.skipToPrevious()
+            syncScope.launch {
+                MusicRepository.savePlaybackState(
+                    context = context.applicationContext,
+                    title = title,
+                    artist = artist,
+                    playing = playing,
+                    cover = cover
+                )
+                YtmGlanceWidget().updateAll(context.applicationContext)
+            }
         }
     }
 }
