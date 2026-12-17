@@ -72,7 +72,15 @@ class MusicListenerService : NotificationListenerService() {
 
         fun syncWithActiveMediaSession(context: Context) {
             val controller = getYtmController(context) ?: return
-            val meta = controller.metadata
+            val meta = controller.metadata ?: return
+            val title = meta.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                ?: return
+            val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: ""
+            val cover = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
             val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
                 ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
                 ?: return
