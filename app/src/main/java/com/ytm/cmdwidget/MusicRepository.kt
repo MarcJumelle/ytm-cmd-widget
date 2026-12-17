@@ -4,7 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.util.Xml
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -12,13 +15,15 @@ import androidx.palette.graphics.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.FileOutputStream
+import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.util.regex.Pattern
 
 val Context.dataStore by preferencesDataStore(name = "ytm_cmd_prefs")
 
@@ -28,6 +33,14 @@ data class TrackSuggestion(
     val artist: String,
     val style: String,
     val fallbackThumb: String = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+)
+
+data class PlaybackSnapshot(
+    val title: String,
+    val artist: String,
+    val isPlaying: Boolean,
+    val ambientColor: Int,
+    val cover: Bitmap?
 )
 
 object MusicRepository {
@@ -41,22 +54,82 @@ object MusicRepository {
         "Variété française" to "PL4fGSI1pDJn50iCQRBwXXUyGjYrMH5Pg1"
     )
 
+    private const val MAX_CACHE_FILES = 30
     private val KEY_ACTIVE_STYLE = stringPreferencesKey("active_style")
     private val KEY_LIKED_IDS = stringSetPreferencesKey("liked_ids")
     private val KEY_DISLIKED_IDS = stringSetPreferencesKey("disliked_ids")
     private val KEY_PENDING_DISLIKE = stringPreferencesKey("pending_dislike_id")
-    private val KEY_CURRENT_SLOTS = stringPreferencesKey("current_slots_serialized")
+    private val KEY_CURRENT_SLOTS_JSON = stringPreferencesKey("current_slots_json")
 
-    var currentTitle: String = "En attente de lecture..."
-    var currentArtist: String = "Ouvre YouTube Music"
-    var currentCover: Bitmap? = null
-    var isPlaying: Boolean = false
-    var ambientColor: Int = Color.parseColor("#141414")
+    private val KEY_NOW_TITLE = stringPreferencesKey("now_title")
+    private val KEY_NOW_ARTIST = stringPreferencesKey("now_artist")
+    private val KEY_NOW_PLAYING = booleanPreferencesKey("now_playing")
+    private val KEY_NOW_AMBIENT = intPreferencesKey("now_ambient")
 
-    private val stylePoolCache = mutableMapOf<String, List<TrackSuggestion>>()
+    @Volatile var currentTitle: String = "En attente de lecture..."
+    @Volatile var currentArtist: String = "Ouvre YouTube Music"
+    @Volatile var currentCover: Bitmap? = null
+    @Volatile var isPlaying: Boolean = false
+    @Volatile var ambientColor: Int = Color.parseColor("#141414")
+
+    private fun stylePoolCacheFile(context: Context, style: String): File {
+        val safeName = style.lowercase().replace(Regex("[^a-z0-9]"), "_")
+        return File(context.cacheDir, "pool_$safeName.json")
+    }
+
+    private fun currentCoverFile(context: Context): File =
+        File(context.cacheDir, "current_cover.jpg")
+
+    suspend fun savePlaybackState(
+        context: Context,
+        title: String,
+        artist: String,
+        playing: Boolean,
+        cover: Bitmap? = currentCover
+    ) = withContext(Dispatchers.IO) {
+        currentTitle = title.ifBlank { "En attente de lecture..." }
+        currentArtist = artist.ifBlank { "Ouvre YouTube Music" }
+        isPlaying = playing
+        if (cover != null && !cover.isRecycled) {
+            currentCover = cover
+            updateAmbientColorFromBitmap(cover)
+            saveBitmapToCache(currentCoverFile(context), cover)
+        }
+        context.dataStore.edit { prefs ->
+            prefs[KEY_NOW_TITLE] = currentTitle
+            prefs[KEY_NOW_ARTIST] = currentArtist
+            prefs[KEY_NOW_PLAYING] = isPlaying
+            prefs[KEY_NOW_AMBIENT] = ambientColor
+        }
+    }
+
+    suspend fun loadPlaybackSnapshot(context: Context): PlaybackSnapshot = withContext(Dispatchers.IO) {
+        val prefs = context.dataStore.data.first()
+        val title = prefs[KEY_NOW_TITLE] ?: currentTitle
+        val artist = prefs[KEY_NOW_ARTIST] ?: currentArtist
+        val playing = prefs[KEY_NOW_PLAYING] ?: isPlaying
+        val ambient = prefs[KEY_NOW_AMBIENT] ?: ambientColor
+
+        val coverFile = currentCoverFile(context)
+        val cover = currentCover ?: if (coverFile.exists()) {
+            try {
+                BitmapFactory.decodeFile(coverFile.absolutePath)
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+
+        currentTitle = title
+        currentArtist = artist
+        isPlaying = playing
+        ambientColor = ambient
+        currentCover = cover
+
+        PlaybackSnapshot(title, artist, playing, ambient, cover)
+    }
 
     fun updateAmbientColorFromBitmap(bitmap: Bitmap?) {
-        if (bitmap == null) {
+        if (bitmap == null || bitmap.isRecycled) {
             ambientColor = Color.parseColor("#141414")
             return
         }
@@ -86,7 +159,9 @@ object MusicRepository {
         context.dataStore.data.first()[KEY_DISLIKED_IDS] ?: emptySet()
 
     suspend fun toggleLikeCurrent(context: Context) {
-        val trackKey = "${currentTitle.lowercase()}|${currentArtist.lowercase()}"
+        val snap = loadPlaybackSnapshot(context)
+        if (snap.title == "En attente de lecture...") return
+        val trackKey = "${snap.title.lowercase()}\vert{}${snap.artist.lowercase()}"
         context.dataStore.edit { prefs ->
             val current = prefs[KEY_LIKED_IDS]?.toMutableSet() ?: mutableSetOf()
             if (current.contains(trackKey)) current.remove(trackKey) else current.add(trackKey)
@@ -95,7 +170,8 @@ object MusicRepository {
     }
 
     suspend fun isCurrentLiked(context: Context): Boolean {
-        val trackKey = "${currentTitle.lowercase()}|${currentArtist.lowercase()}"
+        val snap = loadPlaybackSnapshot(context)
+        val trackKey = "${snap.title.lowercase()}\vert{}${snap.artist.lowercase()}"
         return getLikedIds(context).contains(trackKey)
     }
 
@@ -118,24 +194,53 @@ object MusicRepository {
         }
     }
 
-    // Sauvegarde sur disque les 4 morceaux actuellement affichés dans le widget
-    suspend fun saveDisplayedSlots(context: Context, style: String, tracks: List<TrackSuggestion>) {
-        val serialized = tracks.take(4).joinToString(";;") {
-            "${it.videoId}||${it.title.replace("||", " ")}||${it.artist.replace("||", " ")}||$style"
+    fun serializeTracksToJson(tracks: List<TrackSuggestion>): String {
+        val arr = JSONArray()
+        tracks.forEach { t ->
+            val obj = JSONObject().apply {
+                put("videoId", t.videoId)
+                put("title", t.title)
+                put("artist", t.artist)
+                put("style", t.style)
+            }
+            arr.put(obj)
         }
-        context.dataStore.edit { it[KEY_CURRENT_SLOTS] = serialized }
+        return arr.toString()
     }
 
-    // Relit sur disque les 4 morceaux affichés (survit à la fermeture du processus par Android)
-    suspend fun getDisplayedSlots(context: Context, expectedStyle: String): List<TrackSuggestion> {
-        val raw = context.dataStore.data.first()[KEY_CURRENT_SLOTS] ?: return emptyList()
-        if (raw.isBlank()) return emptyList()
-        val parsed = raw.split(";;").mapNotNull { entry ->
-            val parts = entry.split("||")
-            if (parts.size >= 4) {
-                TrackSuggestion(parts[0], parts[1], parts[2], parts[3])
-            } else null
+    fun parseTracksFromJson(raw: String?): List<TrackSuggestion> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val vId = obj.optString("videoId")
+                    if (vId.isNotBlank()) {
+                        add(
+                            TrackSuggestion(
+                                videoId = vId,
+                                title = obj.optString("title"),
+                                artist = obj.optString("artist"),
+                                style = obj.optString("style")
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
+    }
+
+    suspend fun saveDisplayedSlots(context: Context, tracks: List<TrackSuggestion>) {
+        val json = serializeTracksToJson(tracks.take(4))
+        context.dataStore.edit { it[KEY_CURRENT_SLOTS_JSON] = json }
+    }
+
+    suspend fun getDisplayedSlots(context: Context, expectedStyle: String): List<TrackSuggestion> {
+        val raw = context.dataStore.data.first()[KEY_CURRENT_SLOTS_JSON]
+        val parsed = parseTracksFromJson(raw)
         return if (parsed.isNotEmpty() && parsed.first().style == expectedStyle) parsed else emptyList()
     }
 
@@ -146,121 +251,199 @@ object MusicRepository {
             .replace("Official Audio", "", ignoreCase = true)
             .trim()
         val cleanArtist = rawArtist.replace("- Topic", "").replace("VEVO", "").trim()
-        return if (cleanTitle.contains("-")) cleanTitle else "$cleanArtist $cleanTitle".trim()
+        return if (cleanTitle.contains("-")) cleanTitle else "$cleanArtist$cleanTitle".trim()
     }
 
-    // Génère et sauvegarde 4 suggestions pour un style donné
-    suspend fun generateAndSaveSuggestions(context: Context, style: String, forceNetwork: Boolean = false): List<TrackSuggestion> =
-        withContext(Dispatchers.IO) {
-            val disliked = getDislikedIds(context)
-            val liked = getLikedIds(context)
+    private fun parseRssXml(xml: String, style: String): List<TrackSuggestion> {
+        val list = mutableListOf<TrackSuggestion>()
+        try {
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setInput(StringReader(xml))
 
-            val pool = if (!forceNetwork && stylePoolCache.containsKey(style)) {
-                stylePoolCache[style]!!
-            } else {
-                val playlistId = DEFAULT_PLAYLISTS[style] ?: DEFAULT_PLAYLISTS["Metal"]!!
-                val fetched = mutableListOf<TrackSuggestion>()
-                try {
-                    val conn = (URL("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId").openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 3000
-                        readTimeout = 3000
-                        setRequestProperty("User-Agent", "Mozilla/5.0")
-                    }
-                    val xml = conn.inputStream.bufferedReader().use { it.readText() }
-                    val entryPattern = Pattern.compile("<entry>(.*?)</entry>", Pattern.DOTALL)
-                    val idPattern = Pattern.compile("<yt:videoId>(.*?)</yt:videoId>")
-                    val titlePattern = Pattern.compile("<title>(.*?)</title>")
-                    val authorPattern = Pattern.compile("<name>(.*?)</name>")
+            var eventType = parser.eventType
+            var insideEntry = false
+            var currentTag = ""
+            var videoId = ""
+            var title = ""
+            var author = ""
 
-                    val matcher = entryPattern.matcher(xml)
-                    while (matcher.find()) {
-                        val entry = matcher.group(1) ?: continue
-                        val idM = idPattern.matcher(entry)
-                        val titleM = titlePattern.matcher(entry)
-                        val authorM = authorPattern.matcher(entry)
-                        if (idM.find() && titleM.find()) {
-                            val vId = idM.group(1) ?: continue
-                            val rawTitle = titleM.group(1)?.replace("&amp;", "&")?.replace("&#39;", "'") ?: ""
-                            val author = if (authorM.find()) authorM.group(1) ?: style else style
-                            fetched.add(TrackSuggestion(vId, rawTitle, author, style))
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> {
+                        currentTag = parser.name ?: ""
+                        if (currentTag == "entry") {
+                            insideEntry = true
+                            videoId = ""
+                            title = ""
+                            author = ""
                         }
                     }
+                    XmlPullParser.TEXT -> if (insideEntry) {
+                        val txt = parser.text ?: ""
+                        when (currentTag) {
+                            "yt:videoId" -> videoId += txt
+                            "title" -> title += txt
+                            "name" -> author += txt
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (parser.name == "entry" && insideEntry) {
+                            if (videoId.isNotBlank() && title.isNotBlank()) {
+                                list.add(
+                                    TrackSuggestion(
+                                        videoId = videoId.trim(),
+                                        title = title.trim(),
+                                        artist = author.trim().ifBlank { style },
+                                        style = style
+                                    )
+                                )
+                            }
+                            insideEntry = false
+                        }
+                        currentTag = ""
+                    }
+                }
+                eventType = parser.next()
+            }
+        } catch (_: Exception) { }
+        return list
+    }
+
+    suspend fun generateAndSaveSuggestions(
+        context: Context,
+        style: String,
+        forceNetwork: Boolean = false
+    ): List<TrackSuggestion> = withContext(Dispatchers.IO) {
+        val disliked = getDislikedIds(context)
+        val liked = getLikedIds(context)
+        val poolFile = stylePoolCacheFile(context, style)
+
+        var pool = if (!forceNetwork && poolFile.exists()) {
+            parseTracksFromJson(poolFile.readText())
+        } else {
+            emptyList()
+        }
+
+        if (pool.isEmpty() || forceNetwork) {
+            val playlistId = DEFAULT_PLAYLISTS[style] ?: DEFAULT_PLAYLISTS["Metal"]!!
+            val xml = httpGetString("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId")
+            val fetched = if (!xml.isNullOrBlank()) parseRssXml(xml, style) else emptyList()
+            pool = if (fetched.isNotEmpty()) {
+                try {
+                    poolFile.writeText(serializeTracksToJson(fetched))
                 } catch (_: Exception) { }
-
-                if (fetched.isEmpty()) fetched.addAll(getFallbackTracksByStyle(style))
-                stylePoolCache[style] = fetched
                 fetched
+            } else {
+                getFallbackTracksByStyle(style)
             }
-
-            val filtered = pool.filter {
-                val key = "${it.title.lowercase()}|${it.artist.lowercase()}"
-                !disliked.contains(it.videoId) && !disliked.contains(key)
-            }
-
-            val prioritized = filtered.sortedByDescending {
-                liked.contains(it.videoId) || liked.contains("${it.title.lowercase()}|${it.artist.lowercase()}")
-            }
-            val selected = prioritized.take(12).shuffled().take(4)
-            saveDisplayedSlots(context, style, selected)
-            selected
         }
 
-    // Cache disque des pochettes d'album pour affichage instantané sans latence réseau
-    suspend fun getOrFetchSquareAlbumArt(context: Context, track: TrackSuggestion): Bitmap? = withContext(Dispatchers.IO) {
-        val cacheFile = File(context.cacheDir, "art_${track.videoId}.jpg")
-        if (cacheFile.exists()) {
-            BitmapFactory.decodeFile(cacheFile.absolutePath)?.let { return@withContext it }
+        val filtered = pool.filter {
+            val key = "${it.title.lowercase()}\vert{}${it.artist.lowercase()}"
+            !disliked.contains(it.videoId) && !disliked.contains(key)
+        }.ifEmpty { getFallbackTracksByStyle(style) }
+
+        val prioritized = filtered.sortedByDescending {
+            liked.contains(it.videoId) || liked.contains("${it.title.lowercase()}\vert{}${it.artist.lowercase()}")
+        }
+        val selected = prioritized.take(12).shuffled().take(4)
+        saveDisplayedSlots(context, selected)
+        selected
+    }
+
+    suspend fun getOrFetchSquareAlbumArt(context: Context, track: TrackSuggestion): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val cacheFile = File(context.cacheDir, "art_${track.videoId}.jpg")
+            if (cacheFile.exists()) {
+                BitmapFactory.decodeFile(cacheFile.absolutePath)?.let { return@withContext it }
+            }
+
+            val query = cleanTrackQuery(track.title, track.artist)
+            try {
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val jsonStr = httpGetString("https://itunes.apple.com/search?term=$encoded&entity=song&limit=1")
+                if (!jsonStr.isNullOrBlank()) {
+                    val results = JSONObject(jsonStr).getJSONArray("results")
+                    if (results.length() > 0) {
+                        val artUrl = results.getJSONObject(0)
+                            .getString("artworkUrl100")
+                            .replace("100x100bb", "300x300bb")
+                        val bmp = downloadRawBitmap(artUrl)
+                        if (bmp != null) {
+                            saveBitmapToCache(cacheFile, bmp)
+                            pruneArtCache(context)
+                            return@withContext bmp
+                        }
+                    }
+                }
+            } catch (_: Exception) { }
+
+            val raw = downloadRawBitmap(track.fallbackThumb) ?: return@withContext null
+            val size = minOf(raw.width, raw.height)
+            val x = (raw.width - size) / 2
+            val y = (raw.height - size) / 2
+            val square = Bitmap.createBitmap(raw, x, y, size, size)
+            saveBitmapToCache(cacheFile, square)
+            pruneArtCache(context)
+            square
         }
 
-        val query = cleanTrackQuery(track.title, track.artist)
+    private fun pruneArtCache(context: Context) {
         try {
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val apiUrl = "https://itunes.apple.com/search?term=$encoded&entity=song&limit=1"
-            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+            val files = context.cacheDir.listFiles { f -> f.name.startsWith("art_") && f.name.endsWith(".jpg") }
+                ?: return
+            if (files.size > MAX_CACHE_FILES) {
+                files.sortedBy { it.lastModified() }
+                    .take(files.size - MAX_CACHE_FILES)
+                    .forEach { it.delete() }
+            }
+        } catch (_: Exception) { }
+    }
+
+    private fun httpGetString(urlString: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 3000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun downloadRawBitmap(urlString: String): Bitmap? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2500
                 readTimeout = 2500
             }
-            val jsonStr = conn.inputStream.bufferedReader().use { it.readText() }
-            val results = JSONObject(jsonStr).getJSONArray("results")
-            if (results.length() > 0) {
-                val artUrl = results.getJSONObject(0)
-                    .getString("artworkUrl100")
-                    .replace("100x100bb", "300x300bb")
-                val bmp = downloadRawBitmap(artUrl)
-                if (bmp != null) {
-                    saveBitmapToCache(cacheFile, bmp)
-                    return@withContext bmp
-                }
-            }
-        } catch (_: Exception) { }
-
-        val raw = downloadRawBitmap(track.fallbackThumb) ?: return@withContext null
-        val size = minOf(raw.width, raw.height)
-        val x = (raw.width - size) / 2
-        val y = (raw.height - size) / 2
-        val square = Bitmap.createBitmap(raw, x, y, size, size)
-        saveBitmapToCache(cacheFile, square)
-        square
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.use { BitmapFactory.decodeStream(it) }
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun saveBitmapToCache(file: File, bmp: Bitmap) {
         try {
-            FileOutputStream(file).use { out ->
+            val tempFile = File(file.parent, "${file.name}.tmp")
+            FileOutputStream(tempFile).use { out ->
                 bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
             }
+            tempFile.renameTo(file)
         } catch (_: Exception) { }
-    }
-
-    private fun downloadRawBitmap(urlString: String): Bitmap? {
-        return try {
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2500
-                readTimeout = 2500
-            }
-            BitmapFactory.decodeStream(conn.inputStream)
-        } catch (_: Exception) {
-            null
-        }
     }
 
     fun getFallbackTracksByStyle(style: String): List<TrackSuggestion> = when (style) {
