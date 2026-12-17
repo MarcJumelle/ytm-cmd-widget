@@ -88,7 +88,7 @@ object MusicRepository {
         cover: Bitmap? = currentCover
     ) = withContext(Dispatchers.IO) {
         currentTitle = title.ifBlank { "En attente de lecture..." }
-        currentArtist = artist.ifBlank { "Ouvre YouTube Music" }
+        currentArtist = artist.ifBlank { "YouTube Music" }
         isPlaying = playing
         if (cover != null && !cover.isRecycled) {
             currentCover = cover
