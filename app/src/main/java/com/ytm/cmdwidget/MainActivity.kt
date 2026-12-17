@@ -1,5 +1,6 @@
 package com.ytm.cmdwidget
 
+import androidx.lifecycle.lifecycleScope
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
@@ -32,12 +33,12 @@ class MainActivity : ComponentActivity() {
                 onOpenPermissions = {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 },
-                onForceSync = {
-                    MusicListenerService.syncWithActiveMediaSession(this)
-                    CoroutineScope(Dispatchers.IO).launch {
-                        YtmGlanceWidget().updateAll(this@MainActivity)
-                    }
-                }
+               onForceSync = {
+    MusicListenerService.syncWithActiveMediaSession(this)
+    lifecycleScope.launch(Dispatchers.IO) {
+        YtmGlanceWidget().updateAll(this@MainActivity)
+    }
+}
             )
         }
     }
