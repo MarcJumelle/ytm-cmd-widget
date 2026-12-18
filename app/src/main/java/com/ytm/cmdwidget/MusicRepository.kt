@@ -39,6 +39,7 @@ import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
 
 val Context.dataStore by preferencesDataStore(name = "ytm_cmd_prefs")
@@ -73,12 +74,17 @@ data class WidgetUiState(
 
 object MusicRepository {
     private const val MAX_CACHE_FILES = 100
-    private const val POOL_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_NP_CACHE_FILES = 60
+    private const val POOL_MAX_AGE_MS = 6L * 60L * 60L * 1000L
     private const val MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
     private const val AMBIENT_ALGO_VERSION = 2
     private const val LAUNCH_MATCH_WINDOW_MS = 15_000L
-    private const val MAX_RECENT_SLOT_IDS = 10
+    private const val MAX_RECENT_SLOT_IDS = 40
 
+    private const val COVER_SOURCE_NONE = "none"
+    private const val COVER_SOURCE_YTM = "ytm"
+    private const val COVER_SOURCE_SUGGESTION = "suggestion"
+    private const val COVER_SOURCE_ITUNES = "itunes"
 
     private val KEY_ACTIVE_STYLE = stringPreferencesKey("active_style")
     private val KEY_LIKED_KEYS = stringSetPreferencesKey("liked_keys")
@@ -100,12 +106,13 @@ object MusicRepository {
     private val KEY_NOW_TRACK_KEY = stringPreferencesKey("now_track_key")
     private val KEY_NOW_VIDEO_ID = stringPreferencesKey("now_video_id")
     private val KEY_NOW_COVER_VERSION = longPreferencesKey("now_cover_version")
+    private val KEY_NOW_COVER_SOURCE = stringPreferencesKey("now_cover_source")
+    private val KEY_NOW_ITUNES_ATTEMPTED_KEY = stringPreferencesKey("now_itunes_attempted_key")
 
     private val KEY_LAUNCHED_KEY = stringPreferencesKey("launched_track_key")
     private val KEY_LAUNCHED_VIDEO_ID = stringPreferencesKey("launched_video_id")
     private val KEY_LAUNCHED_AT = longPreferencesKey("launched_at_ms")
     private val KEY_RECENT_SLOT_IDS = stringPreferencesKey("recent_slot_ids")
-
 
     private val ioMutex = Mutex()
     private val coverMemoryCache = LruCache<String, Bitmap>(24)
@@ -127,6 +134,12 @@ object MusicRepository {
         val isRefreshing: Boolean
     )
 
+    private sealed class ItunesSearchResult {
+        data class Found(val artUrl: String) : ItunesSearchResult()
+        object NotFound : ItunesSearchResult()
+        object NetworkError : ItunesSearchResult()
+    }
+
     private fun appContext(context: Context): Context = context.applicationContext
 
     private fun stylePoolCacheFile(context: Context, style: String): File {
@@ -144,6 +157,13 @@ object MusicRepository {
 
     private fun currentCoverFile(context: Context): File =
         File(context.cacheDir, "current_cover.jpg")
+
+    private fun nowPlayingArtFile(context: Context, normKey: String): File {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normKey.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(8).joinToString("") { String.format(Locale.ROOT, "%02x", it) }
+        return File(context.cacheDir, "np_art_$hex.jpg")
+    }
 
     fun observeWidgetUiState(context: Context): Flow<WidgetUiState> {
         val ctx = appContext(context)
@@ -191,7 +211,6 @@ object MusicRepository {
             loadCurrentCover(context, raw.coverVersion)
         } else null
 
-        // Recalcule immédiatement la teinte pour le titre déjà en cours après mise à jour de l'app
         val resolvedAmbient = if (cover != null && raw.ambientVersion != AMBIENT_ALGO_VERSION) {
             extractAmbientColor(cover)
         } else {
@@ -256,12 +275,15 @@ object MusicRepository {
         }
         val normKey = TrackUtils.normalizeTrackKey(safeTitle, safeArtist)
 
-        ioMutex.withLock {
+        val stateChanged = ioMutex.withLock {
             val prefs = ctx.dataStore.data.first()
             val prevKey = prefs[KEY_NOW_TRACK_KEY]
             val prevVideoId = prefs[KEY_NOW_VIDEO_ID]
             val prevCoverVersion = prefs[KEY_NOW_COVER_VERSION] ?: 0L
             val prevAmbientVersion = prefs[KEY_AMBIENT_VERSION] ?: 0
+            val prevCoverSource = prefs[KEY_NOW_COVER_SOURCE] ?: COVER_SOURCE_NONE
+            val prevAttemptedKey = prefs[KEY_NOW_ITUNES_ATTEMPTED_KEY]
+
             val launchedKey = prefs[KEY_LAUNCHED_KEY]
             val launchedVideoId = prefs[KEY_LAUNCHED_VIDEO_ID]
             val launchedAt = prefs[KEY_LAUNCHED_AT] ?: 0L
@@ -283,19 +305,34 @@ object MusicRepository {
             var newAmbient = prefs[KEY_NOW_AMBIENT] ?: TrackConstants.DEFAULT_AMBIENT_COLOR
             var newAmbientVersion = prevAmbientVersion
             var newCoverVersion = prevCoverVersion
+            var newCoverSource = prevCoverSource
+            var newAttemptedKey = if (trackChanged) null else prevAttemptedKey
             val coverFile = currentCoverFile(ctx)
 
-            // Priorise toujours la jaquette carrée en cache de la suggestion lancée
+            // 1. Priorité : jaquette carrée en cache de la suggestion lancée
             val suggestionCoverFile = resolvedVideoId?.let { artCacheFile(ctx, it) }
             val hasSuggestionCover = suggestionCoverFile != null && suggestionCoverFile.exists()
             val shouldApplySuggestionCover = hasSuggestionCover && (
                 trackChanged ||
                     prevVideoId != resolvedVideoId ||
+                    prevCoverSource != COVER_SOURCE_SUGGESTION ||
                     prevCoverVersion == 0L ||
                     !coverFile.exists()
                 )
 
-            var appliedSuggestionCover = false
+            // 2. Priorité : pochette carrée iTunes déjà en cache pour ce morceau
+            val npArtFile = if (safeTitle != TrackConstants.DEFAULT_TITLE && normKey.isNotBlank()) {
+                nowPlayingArtFile(ctx, normKey)
+            } else null
+            val hasItunesArt = npArtFile != null && npArtFile.exists()
+            val shouldApplyItunesCover = !hasSuggestionCover && hasItunesArt && (
+                trackChanged ||
+                    prevCoverSource != COVER_SOURCE_ITUNES ||
+                    prevCoverVersion == 0L ||
+                    !coverFile.exists()
+                )
+
+            var appliedCleanCover = false
             if (shouldApplySuggestionCover && suggestionCoverFile != null) {
                 val suggestionBmp = decodeSquareBitmapFromFile(suggestionCoverFile)
                 if (suggestionBmp != null) {
@@ -303,14 +340,34 @@ object MusicRepository {
                     newAmbientVersion = AMBIENT_ALGO_VERSION
                     if (saveBitmapAtomically(coverFile, suggestionBmp)) {
                         newCoverVersion = if (nowMs > prevCoverVersion) nowMs else prevCoverVersion + 1L
+                        newCoverSource = COVER_SOURCE_SUGGESTION
+                        newAttemptedKey = normKey
                         coverMemoryCache.put("__current__@$newCoverVersion", suggestionBmp)
                     }
-                    appliedSuggestionCover = true
+                    appliedCleanCover = true
+                }
+            } else if (shouldApplyItunesCover && npArtFile != null) {
+                val itunesBmp = decodeSquareBitmapFromFile(npArtFile)
+                if (itunesBmp != null) {
+                    touchFile(npArtFile)
+                    newAmbient = extractAmbientColor(itunesBmp)
+                    newAmbientVersion = AMBIENT_ALGO_VERSION
+                    if (saveBitmapAtomically(coverFile, itunesBmp)) {
+                        newCoverVersion = if (nowMs > prevCoverVersion) nowMs else prevCoverVersion + 1L
+                        newCoverSource = COVER_SOURCE_ITUNES
+                        newAttemptedKey = normKey
+                        coverMemoryCache.put("__current__@$newCoverVersion", itunesBmp)
+                    }
+                    appliedCleanCover = true
                 }
             }
 
-            // Empêche une capture vidéo ultérieure d'écraser la jaquette de suggestion
-            if (!appliedSuggestionCover && !(hasSuggestionCover && !trackChanged)) {
+            // 3. Fallback temporaire YTM (protège les pochettes carrées déjà en place)
+            val protectExistingCleanCover = !trackChanged &&
+                (prevCoverSource == COVER_SOURCE_SUGGESTION || prevCoverSource == COVER_SOURCE_ITUNES) &&
+                coverFile.exists()
+
+            if (!appliedCleanCover && !protectExistingCleanCover) {
                 when (coverUpdate) {
                     is CoverUpdate.Provided -> {
                         val rawBmp = coverUpdate.bitmap
@@ -320,6 +377,7 @@ object MusicRepository {
                             newAmbientVersion = AMBIENT_ALGO_VERSION
                             if (saveBitmapAtomically(coverFile, square)) {
                                 newCoverVersion = if (nowMs > prevCoverVersion) nowMs else prevCoverVersion + 1L
+                                newCoverSource = COVER_SOURCE_YTM
                                 coverMemoryCache.put("__current__@$newCoverVersion", square)
                             }
                         }
@@ -329,12 +387,14 @@ object MusicRepository {
                         newAmbient = TrackConstants.DEFAULT_AMBIENT_COLOR
                         newAmbientVersion = AMBIENT_ALGO_VERSION
                         newCoverVersion = 0L
+                        newCoverSource = COVER_SOURCE_NONE
                     }
                     CoverUpdate.Keep -> {
                         if (trackChanged && !coverFile.exists()) {
                             newAmbient = TrackConstants.DEFAULT_AMBIENT_COLOR
                             newAmbientVersion = AMBIENT_ALGO_VERSION
                             newCoverVersion = 0L
+                            newCoverSource = COVER_SOURCE_NONE
                         } else if (prevAmbientVersion != AMBIENT_ALGO_VERSION && coverFile.exists()) {
                             decodeSquareBitmapFromFile(coverFile)?.let { cachedBmp ->
                                 newAmbient = extractAmbientColor(cachedBmp)
@@ -347,6 +407,7 @@ object MusicRepository {
 
             val changed = prevKey != normKey ||
                 prevVideoId != resolvedVideoId ||
+                prevCoverSource != newCoverSource ||
                 prefs[KEY_NOW_TITLE] != safeTitle ||
                 prefs[KEY_NOW_ARTIST] != safeArtist ||
                 prefs[KEY_NOW_PLAYING] != playing ||
@@ -354,7 +415,7 @@ object MusicRepository {
                 prevAmbientVersion != newAmbientVersion ||
                 prefs[KEY_NOW_COVER_VERSION] != newCoverVersion
 
-            if (changed || consumedLaunch) {
+            if (changed || prevAttemptedKey != newAttemptedKey || consumedLaunch) {
                 ctx.dataStore.edit { editPrefs ->
                     if (changed) {
                         editPrefs[KEY_NOW_TITLE] = safeTitle
@@ -364,11 +425,17 @@ object MusicRepository {
                         editPrefs[KEY_AMBIENT_VERSION] = newAmbientVersion
                         editPrefs[KEY_NOW_TRACK_KEY] = normKey
                         editPrefs[KEY_NOW_COVER_VERSION] = newCoverVersion
+                        editPrefs[KEY_NOW_COVER_SOURCE] = newCoverSource
                         if (resolvedVideoId != null) {
                             editPrefs[KEY_NOW_VIDEO_ID] = resolvedVideoId
                         } else {
                             editPrefs.remove(KEY_NOW_VIDEO_ID)
                         }
+                    }
+                    if (newAttemptedKey != null) {
+                        editPrefs[KEY_NOW_ITUNES_ATTEMPTED_KEY] = newAttemptedKey
+                    } else {
+                        editPrefs.remove(KEY_NOW_ITUNES_ATTEMPTED_KEY)
                     }
                     if (consumedLaunch) {
                         editPrefs.remove(KEY_LAUNCHED_KEY)
@@ -379,8 +446,12 @@ object MusicRepository {
             }
             changed
         }
-    }
 
+        if (safeTitle != TrackConstants.DEFAULT_TITLE) {
+            DeezerRecommendationEngine.onPlaybackObserved(ctx, safeTitle, safeArtist, playing)
+        }
+        stateChanged
+    }
 
     suspend fun updatePlayingFlag(context: Context, playing: Boolean) = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
@@ -402,7 +473,7 @@ object MusicRepository {
     suspend fun getCurrentTitle(context: Context): String =
         appContext(context).dataStore.data.first()[KEY_NOW_TITLE] ?: TrackConstants.DEFAULT_TITLE
 
-        suspend fun recordLaunchedTrack(context: Context, track: TrackSuggestion) = withContext(Dispatchers.IO) {
+    suspend fun recordLaunchedTrack(context: Context, track: TrackSuggestion) = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
         val normKey = TrackUtils.normalizeTrackKey(track.title, track.artist)
         ioMutex.withLock {
@@ -456,6 +527,10 @@ object MusicRepository {
                 .filterIndexed { idx, _ -> idx != slotIndex }
                 .map { it.videoId }
                 .toSet()
+            val otherArtists = currentSlots
+                .filterIndexed { idx, _ -> idx != slotIndex }
+                .map { DeezerRecommendationEngine.normalizeSimple(it.artist) }
+                .toSet()
 
             val diskPool = loadPoolFromDisk(ctx, activeStyle)
             val pool = if (diskPool.isNotEmpty()) diskPool else TrackConstants.fallbackTracksFor(activeStyle)
@@ -484,9 +559,14 @@ object MusicRepository {
                     val key = TrackUtils.normalizeTrackKey(track.title, track.artist)
                     track.videoId in liked || key in liked
                 }
-                .take(12)
+                .take(16)
                 .shuffled()
-                .firstOrNull { it.videoId !in otherIds && it.videoId != launchedVideoId }
+                .firstOrNull {
+                    it.videoId !in otherIds &&
+                        it.videoId != launchedVideoId &&
+                        DeezerRecommendationEngine.normalizeSimple(it.artist) !in otherArtists
+                }
+                ?: candidatePool.firstOrNull { it.videoId !in otherIds && it.videoId != launchedVideoId }
 
             val updatedRecentStr = recentIds.joinToString(",")
             if (replacement == null) {
@@ -511,12 +591,12 @@ object MusicRepository {
         }
     }
 
-
     suspend fun getActiveStyle(context: Context): String =
         appContext(context).dataStore.data.first()[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
 
     suspend fun toggleLikeCurrent(context: Context) = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
+        var newlyLiked: Pair<String, String>? = null
         ioMutex.withLock {
             ctx.dataStore.edit { prefs ->
                 val title = prefs[KEY_NOW_TITLE] ?: return@edit
@@ -532,9 +612,14 @@ object MusicRepository {
                 } else {
                     updated.add(key)
                     if (videoId != null) updated.add(videoId)
+                    newlyLiked = title to artist
                 }
                 prefs[KEY_LIKED_KEYS] = updated
             }
+        }
+        val likedPair = newlyLiked
+        if (likedPair != null) {
+            DeezerRecommendationEngine.recordFeedback(ctx, likedPair.first, likedPair.second, isLike = true)
         }
     }
 
@@ -571,13 +656,19 @@ object MusicRepository {
 
     suspend fun confirmPendingDislike(context: Context): Boolean = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
-        ioMutex.withLock {
-            var shouldSkip = false
+        var dislikedPair: Pair<String, String>? = null
+        val shouldSkip = ioMutex.withLock {
+            var skip = false
             ctx.dataStore.edit { prefs ->
                 val pendingKey = prefs[KEY_PENDING_DISLIKE_KEY] ?: return@edit
+                val pendingTitle = prefs[KEY_PENDING_DISLIKE_TITLE] ?: prefs[KEY_NOW_TITLE].orEmpty()
                 val pendingVideoId = prefs[KEY_PENDING_DISLIKE_VIDEO_ID]
                 val currentKey = prefs[KEY_NOW_TRACK_KEY]
-                shouldSkip = currentKey == pendingKey
+                val artist = if (currentKey == pendingKey) prefs[KEY_NOW_ARTIST].orEmpty() else ""
+                skip = currentKey == pendingKey
+                if (pendingTitle.isNotBlank() && artist.isNotBlank()) {
+                    dislikedPair = pendingTitle to artist
+                }
 
                 val disliked = prefs[KEY_DISLIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
                 disliked.add(pendingKey)
@@ -595,8 +686,13 @@ object MusicRepository {
                 prefs.remove(KEY_PENDING_DISLIKE_TITLE)
                 prefs.remove(KEY_PENDING_DISLIKE_VIDEO_ID)
             }
-            shouldSkip
+            skip
         }
+        val pair = dislikedPair
+        if (pair != null) {
+            DeezerRecommendationEngine.recordFeedback(ctx, pair.first, pair.second, isLike = false)
+        }
+        shouldSkip
     }
 
     suspend fun switchStyleLocally(context: Context, newStyle: String): Boolean =
@@ -606,18 +702,28 @@ object MusicRepository {
                 val prefs = ctx.dataStore.data.first()
                 val disliked = prefs[KEY_DISLIKED_KEYS] ?: emptySet()
                 val liked = prefs[KEY_LIKED_KEYS] ?: emptySet()
+                val recentIds = prefs[KEY_RECENT_SLOT_IDS]
+                    ?.split(",")
+                    ?.filter { it.isNotBlank() }
+                    ?.toSet()
+                    ?: emptySet()
 
                 val cachedSlots = loadSavedStyleSlots(ctx, newStyle).filter {
                     it.videoId !in disliked && TrackUtils.normalizeTrackKey(it.title, it.artist) !in disliked
                 }
                 val pool = loadPoolFromDisk(ctx, newStyle)
                 val poolFile = stylePoolCacheFile(ctx, newStyle)
-                val poolExpired = !poolFile.exists() || (System.currentTimeMillis() - poolFile.lastModified() > POOL_MAX_AGE_MS)
+                val hasLegacyRssPool = pool.isNotEmpty() &&
+                    pool.none { DeezerRecommendationEngine.isExternalRecId(it.videoId) }
+                val poolExpired = !poolFile.exists() ||
+                    hasLegacyRssPool ||
+                    (System.currentTimeMillis() - poolFile.lastModified() > POOL_MAX_AGE_MS)
 
                 val immediateSlots = when {
-                    cachedSlots.size == TrackConstants.SLOTS_COUNT -> cachedSlots
-                    pool.isNotEmpty() -> TrackUtils.selectSuggestions(pool, liked, disliked)
-                        .ifEmpty { TrackConstants.fallbackTracksFor(newStyle) }
+                    cachedSlots.size == TrackConstants.SLOTS_COUNT && !hasLegacyRssPool -> cachedSlots
+                    pool.isNotEmpty() -> DeezerRecommendationEngine.selectDiverseSuggestions(
+                        pool, liked, disliked, recentIds
+                    ).ifEmpty { TrackConstants.fallbackTracksFor(newStyle) }
                     else -> TrackConstants.fallbackTracksFor(newStyle)
                 }
 
@@ -670,6 +776,11 @@ object MusicRepository {
         val initialPrefs = ctx.dataStore.data.first()
         val disliked = initialPrefs[KEY_DISLIKED_KEYS] ?: emptySet()
         val liked = initialPrefs[KEY_LIKED_KEYS] ?: emptySet()
+        val recentIds = initialPrefs[KEY_RECENT_SLOT_IDS]
+            ?.split(",")
+            ?.filter { it.isNotBlank() }
+            ?.toMutableList()
+            ?: mutableListOf()
         val currentlyShownIds = parseTracksFromJson(initialPrefs[KEY_CURRENT_SLOTS_JSON])
             .filter { it.style == style }
             .map { it.videoId }
@@ -677,13 +788,24 @@ object MusicRepository {
 
         val poolFile = stylePoolCacheFile(ctx, style)
         val existingPool = loadPoolFromDisk(ctx, style)
-        val poolExpired = !poolFile.exists() || (System.currentTimeMillis() - poolFile.lastModified() > POOL_MAX_AGE_MS)
+        val hasLegacyRssPool = existingPool.isNotEmpty() &&
+            existingPool.none { DeezerRecommendationEngine.isExternalRecId(it.videoId) }
+        val poolExpired = !poolFile.exists() ||
+            hasLegacyRssPool ||
+            (System.currentTimeMillis() - poolFile.lastModified() > POOL_MAX_AGE_MS)
 
         var pool = existingPool
         if ((forceNetwork || existingPool.isEmpty() || poolExpired) && isOnline(ctx)) {
-            val playlistId = TrackConstants.playlistIdFor(style)
-            val xml = httpGetString("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId")
-            val fetched = if (!xml.isNullOrBlank()) parseRssXml(xml, style) else emptyList()
+            val fetchedDeezer = DeezerRecommendationEngine.buildPoolForStyle(ctx, style, isCancelled)
+            val fetched = if (fetchedDeezer.isNotEmpty()) {
+                fetchedDeezer
+            } else {
+                // Secours RSS uniquement si Deezer est temporairement indisponible
+                val playlistId = TrackConstants.playlistIdFor(style)
+                val xml = httpGetString("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId")
+                if (!xml.isNullOrBlank()) parseRssXml(xml, style) else emptyList()
+            }
+
             if (fetched.isNotEmpty()) {
                 pool = fetched
                 ioMutex.withLock {
@@ -695,14 +817,27 @@ object MusicRepository {
         if (isCancelled()) return@withContext
 
         val sourcePool = if (pool.isNotEmpty()) pool else TrackConstants.fallbackTracksFor(style)
-        val selected = if (forceNetwork || currentlyShownIds.size < TrackConstants.SLOTS_COUNT) {
-            TrackUtils.selectSuggestions(
+        val excludeSet = if (forceNetwork || hasLegacyRssPool) {
+            (recentIds + currentlyShownIds).toSet()
+        } else {
+            emptySet()
+        }
+
+        val selected = if (forceNetwork || hasLegacyRssPool || currentlyShownIds.size < TrackConstants.SLOTS_COUNT) {
+            DeezerRecommendationEngine.selectDiverseSuggestions(
                 pool = sourcePool,
                 likedKeys = liked,
                 dislikedKeys = disliked,
-                excludeVideoIds = if (forceNetwork) currentlyShownIds else emptySet()
+                excludeVideoIds = excludeSet
             ).ifEmpty {
-                TrackUtils.selectSuggestions(TrackConstants.fallbackTracksFor(style), liked, emptySet())
+                DeezerRecommendationEngine.selectDiverseSuggestions(
+                    pool = sourcePool,
+                    likedKeys = liked,
+                    dislikedKeys = disliked,
+                    excludeVideoIds = currentlyShownIds
+                )
+            }.ifEmpty {
+                TrackConstants.fallbackTracksFor(style)
             }
         } else {
             val currentTracks = parseTracksFromJson(initialPrefs[KEY_CURRENT_SLOTS_JSON])
@@ -711,7 +846,7 @@ object MusicRepository {
             if (currentTracks.size == TrackConstants.SLOTS_COUNT) {
                 currentTracks
             } else {
-                TrackUtils.selectSuggestions(sourcePool, liked, disliked)
+                DeezerRecommendationEngine.selectDiverseSuggestions(sourcePool, liked, disliked, excludeSet)
                     .ifEmpty { TrackConstants.fallbackTracksFor(style) }
             }
         }
@@ -732,11 +867,20 @@ object MusicRepository {
             val latestStyle = ctx.dataStore.data.first()[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
             if (latestStyle != style) return@withLock
 
+            selected.forEach { t ->
+                recentIds.remove(t.videoId)
+                recentIds.add(t.videoId)
+            }
+            while (recentIds.size > MAX_RECENT_SLOT_IDS) {
+                recentIds.removeAt(0)
+            }
+
             val json = serializeTracksToJson(selected)
             writeTextSafely(styleLastSlotsFile(ctx, style), json)
             ctx.dataStore.edit { editPrefs ->
                 editPrefs[KEY_CURRENT_SLOTS_JSON] = json
                 editPrefs[KEY_SLOTS_VERSION] = System.currentTimeMillis()
+                editPrefs[KEY_RECENT_SLOT_IDS] = recentIds.joinToString(",")
                 editPrefs[KEY_IS_REFRESHING] = false
             }
         }
@@ -753,6 +897,8 @@ object MusicRepository {
 
             val cacheFile = artCacheFile(context, track.videoId)
             val query = TrackUtils.cleanTrackQuery(track.title, track.artist)
+
+            // 1. iTunes Search API (pochettes carrées 300x300)
             try {
                 val encoded = URLEncoder.encode(query, "UTF-8")
                 val jsonStr = httpGetString("https://itunes.apple.com/search?term=$encoded&entity=song&limit=1")
@@ -772,6 +918,29 @@ object MusicRepository {
                     }
                 }
             } catch (_: Exception) { }
+
+            // 2. Secours Deezer public (sans clé, très fiable sur le catalogue FR)
+            try {
+                val encoded = URLEncoder.encode("${track.artist} ${track.title}".trim(), "UTF-8")
+                val jsonStr = httpGetString("https://api.deezer.com/search?q=$encoded&limit=1")
+                if (!jsonStr.isNullOrBlank()) {
+                    val data = JSONObject(jsonStr).optJSONArray("data")
+                    if (data != null && data.length() > 0) {
+                        val artUrl = data.optJSONObject(0)
+                            ?.optJSONObject("album")
+                            ?.optString("cover_medium")
+                        if (!artUrl.isNullOrBlank()) {
+                            val bmp = downloadAndDecodeSquareBitmap(artUrl)
+                            if (bmp != null) {
+                                saveAndIndexCover(context, cacheFile, track.videoId, bmp)
+                                return@withContext bmp
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) { }
+
+            if (DeezerRecommendationEngine.isExternalRecId(track.videoId)) return@withContext null
 
             val fallbackBmp = downloadAndDecodeSquareBitmap(track.fallbackThumb) ?: return@withContext null
             saveAndIndexCover(context, cacheFile, track.videoId, fallbackBmp)
@@ -898,7 +1067,6 @@ object MusicRepository {
     private fun extractAmbientColor(bitmap: Bitmap): Int {
         return try {
             val palette = Palette.from(bitmap).generate()
-            // Priorise les teintes vibrantes pour un vrai fond ambiant visible même sur pochettes sombres
             val baseColor = listOfNotNull(
                 palette.vibrantSwatch,
                 palette.darkVibrantSwatch,
@@ -912,16 +1080,14 @@ object MusicRepository {
             Color.colorToHSV(baseColor, hsv)
 
             if (hsv[1] < 0.15f) {
-                // Pochette noir & blanc / neutre : gris anthracite propre
                 Color.rgb(31, 31, 31)
             } else {
                 val hue = hsv[0]
                 hsv[1] = (hsv[1] * 1.15f).coerceIn(0.32f, 0.72f)
-                // Équilibre la luminosité perçue selon la teinte pour garder un contraste net
                 hsv[2] = when (hue) {
-                    in 40f..165f -> 0.25f   // Jaune / olive / vert
-                    in 165f..210f -> 0.30f  // Cyan / turquoise
-                    else -> 0.34f           // Rouge / orange / bleu / violet / magenta
+                    in 40f..165f -> 0.25f
+                    in 165f..210f -> 0.30f
+                    else -> 0.34f
                 }
                 Color.HSVToColor(hsv)
             }
@@ -1137,6 +1303,193 @@ object MusicRepository {
         } catch (_: Exception) { }
     }
 
+    suspend fun getPendingItunesCoverLookup(context: Context): Triple<String, String, String>? =
+        withContext(Dispatchers.IO) {
+            val prefs = appContext(context).dataStore.data.first()
+            val title = prefs[KEY_NOW_TITLE] ?: return@withContext null
+            if (title == TrackConstants.DEFAULT_TITLE) return@withContext null
+            val artist = prefs[KEY_NOW_ARTIST] ?: ""
+            val normKey = prefs[KEY_NOW_TRACK_KEY] ?: TrackUtils.normalizeTrackKey(title, artist)
+            if (normKey.isBlank()) return@withContext null
+
+            val coverSource = prefs[KEY_NOW_COVER_SOURCE] ?: COVER_SOURCE_NONE
+            if (coverSource == COVER_SOURCE_SUGGESTION || coverSource == COVER_SOURCE_ITUNES) {
+                return@withContext null
+            }
+
+            val attemptedKey = prefs[KEY_NOW_ITUNES_ATTEMPTED_KEY]
+            if (attemptedKey == normKey) return@withContext null
+
+            Triple(normKey, title, artist)
+        }
+
+    suspend fun fetchAndApplyNowPlayingCover(
+        context: Context,
+        expectedNormKey: String,
+        title: String,
+        artist: String,
+        isCancelled: () -> Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (isCancelled()) return@withContext false
+        val ctx = appContext(context)
+        val cacheFile = nowPlayingArtFile(ctx, expectedNormKey)
+
+        val existingBmp = if (cacheFile.exists()) {
+            decodeSquareBitmapFromFile(cacheFile)?.also { touchFile(cacheFile) }
+        } else null
+
+        val bmpToApply = if (existingBmp != null) {
+            existingBmp
+        } else {
+            if (!isOnline(ctx)) return@withContext false
+            when (val searchResult = searchItunesArtworkUrl(title, artist)) {
+                is ItunesSearchResult.NetworkError -> return@withContext false
+                is ItunesSearchResult.NotFound -> {
+                    ioMutex.withLock {
+                        val currentKey = ctx.dataStore.data.first()[KEY_NOW_TRACK_KEY]
+                        if (currentKey == expectedNormKey) {
+                            ctx.dataStore.edit { it[KEY_NOW_ITUNES_ATTEMPTED_KEY] = expectedNormKey }
+                        }
+                    }
+                    return@withContext false
+                }
+                is ItunesSearchResult.Found -> {
+                    if (isCancelled()) return@withContext false
+                    val downloaded = downloadAndDecodeSquareBitmap(searchResult.artUrl)
+                        ?: return@withContext false
+                    ioMutex.withLock {
+                        if (saveBitmapAtomically(cacheFile, downloaded)) {
+                            pruneNowPlayingArtCache(ctx)
+                        }
+                    }
+                    downloaded
+                }
+            }
+        }
+
+        if (isCancelled()) return@withContext false
+
+        ioMutex.withLock {
+            val prefs = ctx.dataStore.data.first()
+            if (prefs[KEY_NOW_TRACK_KEY] != expectedNormKey) return@withLock false
+            val coverFile = currentCoverFile(ctx)
+            if (prefs[KEY_NOW_COVER_SOURCE] == COVER_SOURCE_SUGGESTION && coverFile.exists()) {
+                return@withLock false
+            }
+
+            val prevCoverVersion = prefs[KEY_NOW_COVER_VERSION] ?: 0L
+            val nowMs = System.currentTimeMillis()
+            val newAmbient = extractAmbientColor(bmpToApply)
+            if (!saveBitmapAtomically(coverFile, bmpToApply)) return@withLock false
+
+            val newCoverVersion = if (nowMs > prevCoverVersion) nowMs else prevCoverVersion + 1L
+            coverMemoryCache.put("__current__@$newCoverVersion", bmpToApply)
+            ctx.dataStore.edit { editPrefs ->
+                editPrefs[KEY_NOW_AMBIENT] = newAmbient
+                editPrefs[KEY_AMBIENT_VERSION] = AMBIENT_ALGO_VERSION
+                editPrefs[KEY_NOW_COVER_VERSION] = newCoverVersion
+                editPrefs[KEY_NOW_COVER_SOURCE] = COVER_SOURCE_ITUNES
+                editPrefs[KEY_NOW_ITUNES_ATTEMPTED_KEY] = expectedNormKey
+            }
+            true
+        }
+    }
+
+    private fun searchItunesArtworkUrl(rawTitle: String, rawArtist: String): ItunesSearchResult {
+        val rawCleanTitle = rawTitle
+            .replace(Regex("\\(.*?\\)|\\[.*?\\]"), " ")
+            .replace(
+                Regex(
+                    "\\b(official\\s+music\\s+video|official\\s+video|official\\s+audio|clip\\s+officiel|lyric\\s+video|lyrics|remastered(?:\\s+\\d{4})?|hd|4k)\\b",
+                    RegexOption.IGNORE_CASE
+                ),
+                " "
+            )
+            .trim()
+        val split = TrackUtils.splitArtistAndTitle(rawCleanTitle)
+        val isGenericArtist = rawArtist.isBlank() ||
+            rawArtist.equals(TrackConstants.UNKNOWN_ARTIST, ignoreCase = true) ||
+            rawArtist.endsWith("VEVO", ignoreCase = true) ||
+            rawArtist.endsWith("- Topic", ignoreCase = true)
+
+        val (matchTitle, matchArtist) = if (split != null && isGenericArtist) {
+            split.second to split.first
+        } else {
+            rawTitle to rawArtist
+        }
+
+        val query = TrackUtils.cleanTrackQuery(matchTitle, matchArtist)
+        if (query.isBlank()) return ItunesSearchResult.NotFound
+
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val jsonStr = httpGetString("https://itunes.apple.com/search?term=$encoded&entity=song&limit=5")
+            ?: return ItunesSearchResult.NetworkError
+
+        return try {
+            val results = JSONObject(jsonStr).optJSONArray("results")
+                ?: return ItunesSearchResult.NotFound
+            for (i in 0 until results.length()) {
+                val obj = results.optJSONObject(i) ?: continue
+                val candTitle = obj.optString("trackName")
+                val candArtist = obj.optString("artistName")
+                val artUrl = obj.optString("artworkUrl100").replace("100x100bb", "300x300bb")
+                if (artUrl.isBlank()) continue
+                if (matchesItunesTrack(matchTitle, matchArtist, candTitle, candArtist)) {
+                    return ItunesSearchResult.Found(artUrl)
+                }
+            }
+            ItunesSearchResult.NotFound
+        } catch (_: Exception) {
+            ItunesSearchResult.NotFound
+        }
+    }
+
+    private fun matchesItunesTrack(
+        queryTitle: String,
+        queryArtist: String,
+        candTitle: String,
+        candArtist: String
+    ): Boolean {
+        val wantTitle = TrackUtils.normalizeTrackKey(queryTitle, "")
+        val gotTitle = TrackUtils.normalizeTrackKey(candTitle, "")
+        if (wantTitle.isBlank() || gotTitle.isBlank()) return false
+
+        val wantTitleTokens = wantTitle.split(" ").filter { it.isNotBlank() }.toSet()
+        val gotTitleTokens = gotTitle.split(" ").filter { it.isNotBlank() }.toSet()
+        val titleMatches = gotTitle.contains(wantTitle) ||
+            wantTitle.contains(gotTitle) ||
+            (wantTitleTokens.isNotEmpty() && wantTitleTokens.intersect(gotTitleTokens).size * 2 >= wantTitleTokens.size)
+
+        val wantArtist = TrackUtils.normalizeTrackKey("", queryArtist)
+        if (wantArtist.isBlank() || wantArtist == "youtube music") {
+            return gotTitle.contains(wantTitle) || wantTitle.contains(gotTitle)
+        }
+
+        val gotArtist = TrackUtils.normalizeTrackKey("", candArtist)
+        if (gotArtist.isBlank()) return false
+
+        val wantArtistCompact = wantArtist.replace(" ", "")
+        val gotArtistCompact = gotArtist.replace(" ", "")
+        val artistMatches = gotArtistCompact.contains(wantArtistCompact) ||
+            wantArtistCompact.contains(gotArtistCompact) ||
+            wantArtist.split(" ").filter { it.length >= 2 }.any { it in gotArtist.split(" ") }
+
+        return titleMatches && artistMatches
+    }
+
+    private fun pruneNowPlayingArtCache(context: Context) {
+        try {
+            val files = context.cacheDir.listFiles { f ->
+                f.name.startsWith("np_art_") && f.name.endsWith(".jpg")
+            } ?: return
+            if (files.size > MAX_NP_CACHE_FILES) {
+                files.sortedBy { it.lastModified() }
+                    .take(files.size - MAX_NP_CACHE_FILES)
+                    .forEach { it.delete() }
+            }
+        } catch (_: Exception) { }
+    }
+
     private fun pruneArtCache(context: Context) {
         try {
             val files = context.cacheDir.listFiles { f ->
@@ -1150,4 +1503,3 @@ object MusicRepository {
         } catch (_: Exception) { }
     }
 }
-
