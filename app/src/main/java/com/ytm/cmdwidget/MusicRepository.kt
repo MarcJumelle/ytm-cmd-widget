@@ -4,254 +4,771 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.LruCache
 import android.util.Xml
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.palette.graphics.Palette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 
 val Context.dataStore by preferencesDataStore(name = "ytm_cmd_prefs")
 
-data class TrackSuggestion(
-    val videoId: String,
-    val title: String,
-    val artist: String,
-    val style: String,
-    val fallbackThumb: String = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-)
+sealed class CoverUpdate {
+    object Keep : CoverUpdate()
+    object Clear : CoverUpdate()
+    data class Provided(val bitmap: Bitmap) : CoverUpdate()
+}
 
 data class PlaybackSnapshot(
     val title: String,
     val artist: String,
     val isPlaying: Boolean,
     val ambientColor: Int,
+    val trackKey: String,
+    val videoId: String?,
     val cover: Bitmap?
 )
 
+data class WidgetUiState(
+    val playback: PlaybackSnapshot,
+    val dotTitleBitmap: Bitmap,
+    val activeStyle: String,
+    val isLiked: Boolean,
+    val pendingDislike: PendingDislike?,
+    val suggestions: List<Pair<TrackSuggestion, Bitmap?>>,
+    val isRefreshing: Boolean
+)
+
 object MusicRepository {
-    val STYLES = listOf("Metal", "Rock classique", "Jazz", "Electro", "Variété française")
+    private const val MAX_CACHE_FILES = 100
+    private const val POOL_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
 
-    val DEFAULT_PLAYLISTS = mapOf(
-        "Metal" to "PLhQCJTkrHOwSX8LUnIMgaTq3chP1tiTut",
-        "Rock classique" to "PL3485902CC4FB6C67",
-        "Jazz" to "PL8F6B0753B2BB128D",
-        "Electro" to "PLw-VjHDlEOgs658kAHR_LAaILBXb-s6Q5",
-        "Variété française" to "PL4fGSI1pDJn50iCQRBwXXUyGjYrMH5Pg1"
-    )
-
-    private const val MAX_CACHE_FILES = 30
     private val KEY_ACTIVE_STYLE = stringPreferencesKey("active_style")
-    private val KEY_LIKED_IDS = stringSetPreferencesKey("liked_ids")
-    private val KEY_DISLIKED_IDS = stringSetPreferencesKey("disliked_ids")
-    private val KEY_PENDING_DISLIKE = stringPreferencesKey("pending_dislike_id")
+    private val KEY_LIKED_KEYS = stringSetPreferencesKey("liked_keys")
+    private val KEY_DISLIKED_KEYS = stringSetPreferencesKey("disliked_keys")
+
+    private val KEY_PENDING_DISLIKE_KEY = stringPreferencesKey("pending_dislike_key")
+    private val KEY_PENDING_DISLIKE_TITLE = stringPreferencesKey("pending_dislike_title")
+    private val KEY_PENDING_DISLIKE_VIDEO_ID = stringPreferencesKey("pending_dislike_video_id")
+
     private val KEY_CURRENT_SLOTS_JSON = stringPreferencesKey("current_slots_json")
+    private val KEY_SLOTS_VERSION = longPreferencesKey("slots_version")
+    private val KEY_IS_REFRESHING = booleanPreferencesKey("is_refreshing")
 
     private val KEY_NOW_TITLE = stringPreferencesKey("now_title")
     private val KEY_NOW_ARTIST = stringPreferencesKey("now_artist")
     private val KEY_NOW_PLAYING = booleanPreferencesKey("now_playing")
     private val KEY_NOW_AMBIENT = intPreferencesKey("now_ambient")
+    private val KEY_NOW_TRACK_KEY = stringPreferencesKey("now_track_key")
+    private val KEY_NOW_VIDEO_ID = stringPreferencesKey("now_video_id")
+    private val KEY_NOW_COVER_VERSION = longPreferencesKey("now_cover_version")
 
-    @Volatile var currentTitle: String = "En attente de lecture..."
-    @Volatile var currentArtist: String = "Ouvre YouTube Music"
-    @Volatile var currentCover: Bitmap? = null
-    @Volatile var isPlaying: Boolean = false
-    @Volatile var ambientColor: Int = Color.parseColor("#141414")
+    private val KEY_LAUNCHED_KEY = stringPreferencesKey("launched_track_key")
+    private val KEY_LAUNCHED_VIDEO_ID = stringPreferencesKey("launched_video_id")
+
+    private val ioMutex = Mutex()
+    private val coverMemoryCache = LruCache<String, Bitmap>(24)
+
+    private data class RawWidgetPrefs(
+        val title: String,
+        val artist: String,
+        val isPlaying: Boolean,
+        val ambientColor: Int,
+        val trackKey: String,
+        val videoId: String?,
+        val coverVersion: Long,
+        val activeStyle: String,
+        val likedKeys: Set<String>,
+        val pendingDislike: PendingDislike?,
+        val slotsJson: String?,
+        val slotsVersion: Long,
+        val isRefreshing: Boolean
+    )
+
+    private fun appContext(context: Context): Context = context.applicationContext
 
     private fun stylePoolCacheFile(context: Context, style: String): File {
-        val safeName = style.lowercase().replace(Regex("[^a-z0-9]"), "_")
+        val safeName = style.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "_")
         return File(context.cacheDir, "pool_$safeName.json")
     }
 
+    private fun styleLastSlotsFile(context: Context, style: String): File {
+        val safeName = style.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "_")
+        return File(context.cacheDir, "slots_$safeName.json")
+    }
+
+    private fun artCacheFile(context: Context, videoId: String): File =
+        File(context.cacheDir, "art_$videoId.jpg")
+
     private fun currentCoverFile(context: Context): File =
         File(context.cacheDir, "current_cover.jpg")
+
+    fun observeWidgetUiState(context: Context): Flow<WidgetUiState> {
+        val ctx = appContext(context)
+        return ctx.dataStore.data
+            .map { prefs ->
+                val title = prefs[KEY_NOW_TITLE] ?: TrackConstants.DEFAULT_TITLE
+                val artist = prefs[KEY_NOW_ARTIST] ?: TrackConstants.DEFAULT_ARTIST
+                val pendingKey = prefs[KEY_PENDING_DISLIKE_KEY]
+                val pendingTitle = prefs[KEY_PENDING_DISLIKE_TITLE]
+                val pending = if (!pendingKey.isNullOrBlank()) {
+                    PendingDislike(
+                        key = pendingKey,
+                        title = pendingTitle?.ifBlank { title } ?: title,
+                        videoId = prefs[KEY_PENDING_DISLIKE_VIDEO_ID]
+                    )
+                } else null
+
+                RawWidgetPrefs(
+                    title = title,
+                    artist = artist,
+                    isPlaying = prefs[KEY_NOW_PLAYING] ?: false,
+                    ambientColor = prefs[KEY_NOW_AMBIENT] ?: TrackConstants.DEFAULT_AMBIENT_COLOR,
+                    trackKey = prefs[KEY_NOW_TRACK_KEY] ?: TrackUtils.normalizeTrackKey(title, artist),
+                    videoId = prefs[KEY_NOW_VIDEO_ID],
+                    coverVersion = prefs[KEY_NOW_COVER_VERSION] ?: 0L,
+                    activeStyle = prefs[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE,
+                    likedKeys = prefs[KEY_LIKED_KEYS] ?: emptySet(),
+                    pendingDislike = pending,
+                    slotsJson = prefs[KEY_CURRENT_SLOTS_JSON],
+                    slotsVersion = prefs[KEY_SLOTS_VERSION] ?: 0L,
+                    isRefreshing = prefs[KEY_IS_REFRESHING] ?: false
+                )
+            }
+            .distinctUntilChanged()
+            .map { raw -> buildWidgetUiState(ctx, raw) }
+            .flowOn(Dispatchers.IO)
+    }
+
+    suspend fun loadWidgetUiState(context: Context): WidgetUiState =
+        observeWidgetUiState(context).first()
+
+    private suspend fun buildWidgetUiState(context: Context, raw: RawWidgetPrefs): WidgetUiState {
+        val cover = if (raw.coverVersion > 0L) {
+            loadCurrentCover(context, raw.coverVersion)
+        } else null
+
+        val isLiked = raw.title != TrackConstants.DEFAULT_TITLE && (
+            raw.trackKey in raw.likedKeys || (raw.videoId != null && raw.videoId in raw.likedKeys)
+            )
+
+        val parsedSlots = parseTracksFromJson(raw.slotsJson)
+            .filter { it.style == raw.activeStyle }
+            .ifEmpty { loadSavedStyleSlots(context, raw.activeStyle) }
+            .ifEmpty { TrackConstants.fallbackTracksFor(raw.activeStyle) }
+            .take(TrackConstants.SLOTS_COUNT)
+
+        val suggestionsWithArt = parsedSlots.map { track ->
+            track to loadCachedCover(context, track.videoId)
+        }
+
+        val dotTitleBmp = NothingDotRenderer.getOrRenderDotText(
+            text = raw.title.uppercase(Locale.ROOT),
+            textSizePx = 44f,
+            colorInt = Color.parseColor("#F5F5F5"),
+            maxWidthPx = 560
+        )
+
+        val snapshot = PlaybackSnapshot(
+            title = raw.title,
+            artist = raw.artist,
+            isPlaying = raw.isPlaying,
+            ambientColor = raw.ambientColor,
+            trackKey = raw.trackKey,
+            videoId = raw.videoId,
+            cover = cover
+        )
+
+        return WidgetUiState(
+            playback = snapshot,
+            dotTitleBitmap = dotTitleBmp,
+            activeStyle = raw.activeStyle,
+            isLiked = isLiked,
+            pendingDislike = raw.pendingDislike,
+            suggestions = suggestionsWithArt,
+            isRefreshing = raw.isRefreshing
+        )
+    }
 
     suspend fun savePlaybackState(
         context: Context,
         title: String,
         artist: String,
         playing: Boolean,
-        cover: Bitmap? = currentCover
-    ) = withContext(Dispatchers.IO) {
-        currentTitle = title.ifBlank { "En attente de lecture..." }
-        currentArtist = artist.ifBlank { "YouTube Music" }
-        isPlaying = playing
-        if (cover != null && !cover.isRecycled) {
-            currentCover = cover
-            updateAmbientColorFromBitmap(cover)
-            saveBitmapToCache(currentCoverFile(context), cover)
+        coverUpdate: CoverUpdate = CoverUpdate.Keep
+    ): Boolean = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        val safeTitle = title.ifBlank { TrackConstants.DEFAULT_TITLE }
+        val safeArtist = artist.ifBlank {
+            if (safeTitle == TrackConstants.DEFAULT_TITLE) TrackConstants.DEFAULT_ARTIST else TrackConstants.UNKNOWN_ARTIST
         }
-        context.dataStore.edit { prefs ->
-            prefs[KEY_NOW_TITLE] = currentTitle
-            prefs[KEY_NOW_ARTIST] = currentArtist
-            prefs[KEY_NOW_PLAYING] = isPlaying
-            prefs[KEY_NOW_AMBIENT] = ambientColor
-        }
-    }
+        val normKey = TrackUtils.normalizeTrackKey(safeTitle, safeArtist)
 
-    suspend fun loadPlaybackSnapshot(context: Context): PlaybackSnapshot = withContext(Dispatchers.IO) {
-        val prefs = context.dataStore.data.first()
-        val title = prefs[KEY_NOW_TITLE] ?: currentTitle
-        val artist = prefs[KEY_NOW_ARTIST] ?: currentArtist
-        val playing = prefs[KEY_NOW_PLAYING] ?: isPlaying
-        val ambient = prefs[KEY_NOW_AMBIENT] ?: ambientColor
+        ioMutex.withLock {
+            val prefs = ctx.dataStore.data.first()
+            val prevKey = prefs[KEY_NOW_TRACK_KEY]
+            val prevCoverVersion = prefs[KEY_NOW_COVER_VERSION] ?: 0L
+            val launchedKey = prefs[KEY_LAUNCHED_KEY]
+            val launchedVideoId = prefs[KEY_LAUNCHED_VIDEO_ID]
 
-        val coverFile = currentCoverFile(context)
-        val cover = currentCover ?: if (coverFile.exists()) {
-            try {
-                BitmapFactory.decodeFile(coverFile.absolutePath)
-            } catch (_: Exception) {
-                null
+            val trackChanged = prevKey != null && prevKey != normKey
+            val resolvedVideoId = when {
+                launchedKey == normKey && !launchedVideoId.isNullOrBlank() -> launchedVideoId
+                !trackChanged -> prefs[KEY_NOW_VIDEO_ID]
+                else -> null
             }
-        } else null
 
-        currentTitle = title
-        currentArtist = artist
-        isPlaying = playing
-        ambientColor = ambient
-        currentCover = cover
+            var newAmbient = prefs[KEY_NOW_AMBIENT] ?: TrackConstants.DEFAULT_AMBIENT_COLOR
+            var newCoverVersion = prevCoverVersion
+            val coverFile = currentCoverFile(ctx)
 
-        PlaybackSnapshot(title, artist, playing, ambient, cover)
-    }
-
-    fun updateAmbientColorFromBitmap(bitmap: Bitmap?) {
-        if (bitmap == null || bitmap.isRecycled) {
-            ambientColor = Color.parseColor("#141414")
-            return
-        }
-        val palette = Palette.from(bitmap).generate()
-        val dominant = palette.getDarkVibrantColor(
-            palette.getDarkMutedColor(
-                palette.getDominantColor(Color.parseColor("#141414"))
-            )
-        )
-        val r = (Color.red(dominant) * 0.25f).toInt().coerceIn(14, 52)
-        val g = (Color.green(dominant) * 0.25f).toInt().coerceIn(14, 52)
-        val b = (Color.blue(dominant) * 0.25f).toInt().coerceIn(14, 52)
-        ambientColor = Color.rgb(r, g, b)
-    }
-
-    suspend fun getActiveStyle(context: Context): String =
-        context.dataStore.data.first()[KEY_ACTIVE_STYLE] ?: "Metal"
-
-    suspend fun setActiveStyle(context: Context, style: String) {
-        context.dataStore.edit { it[KEY_ACTIVE_STYLE] = style }
-    }
-
-    suspend fun getLikedIds(context: Context): Set<String> =
-        context.dataStore.data.first()[KEY_LIKED_IDS] ?: emptySet()
-
-    suspend fun getDislikedIds(context: Context): Set<String> =
-        context.dataStore.data.first()[KEY_DISLIKED_IDS] ?: emptySet()
-
-    suspend fun toggleLikeCurrent(context: Context) {
-        val snap = loadPlaybackSnapshot(context)
-        if (snap.title == "En attente de lecture...") return
-        val trackKey = "${snap.title.lowercase()}|${snap.artist.lowercase()}"
-        context.dataStore.edit { prefs ->
-            val current = prefs[KEY_LIKED_IDS]?.toMutableSet() ?: mutableSetOf()
-            if (current.contains(trackKey)) current.remove(trackKey) else current.add(trackKey)
-            prefs[KEY_LIKED_IDS] = current
-        }
-    }
-
-    suspend fun isCurrentLiked(context: Context): Boolean {
-        val snap = loadPlaybackSnapshot(context)
-        val trackKey = "${snap.title.lowercase()}|${snap.artist.lowercase()}"
-        return getLikedIds(context).contains(trackKey)
-    }
-
-    suspend fun setPendingDislike(context: Context, trackKey: String?) {
-        context.dataStore.edit { prefs ->
-            if (trackKey == null) prefs.remove(KEY_PENDING_DISLIKE)
-            else prefs[KEY_PENDING_DISLIKE] = trackKey
-        }
-    }
-
-    suspend fun getPendingDislike(context: Context): String? =
-        context.dataStore.data.first()[KEY_PENDING_DISLIKE]
-
-    suspend fun confirmDislike(context: Context, trackKey: String) {
-        context.dataStore.edit { prefs ->
-            val disliked = prefs[KEY_DISLIKED_IDS]?.toMutableSet() ?: mutableSetOf()
-            disliked.add(trackKey)
-            prefs[KEY_DISLIKED_IDS] = disliked
-            prefs.remove(KEY_PENDING_DISLIKE)
-        }
-    }
-
-    fun serializeTracksToJson(tracks: List<TrackSuggestion>): String {
-        val arr = JSONArray()
-        tracks.forEach { t ->
-            val obj = JSONObject().apply {
-                put("videoId", t.videoId)
-                put("title", t.title)
-                put("artist", t.artist)
-                put("style", t.style)
-            }
-            arr.put(obj)
-        }
-        return arr.toString()
-    }
-
-    fun parseTracksFromJson(raw: String?): List<TrackSuggestion> {
-        if (raw.isNullOrBlank()) return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val vId = obj.optString("videoId")
-                    if (vId.isNotBlank()) {
-                        add(
-                            TrackSuggestion(
-                                videoId = vId,
-                                title = obj.optString("title"),
-                                artist = obj.optString("artist"),
-                                style = obj.optString("style")
-                            )
-                        )
+            when (coverUpdate) {
+                is CoverUpdate.Provided -> {
+                    val rawBmp = coverUpdate.bitmap
+                    if (!rawBmp.isRecycled) {
+                        val square = cropAndScaleToSquare(rawBmp, TrackConstants.COVER_SIZE_PX)
+                        newAmbient = extractAmbientColor(square)
+                        if (saveBitmapAtomically(coverFile, square)) {
+                            newCoverVersion = System.currentTimeMillis()
+                            coverMemoryCache.put("__current__@$newCoverVersion", square)
+                        }
+                    }
+                }
+                CoverUpdate.Clear -> {
+                    if (coverFile.exists()) coverFile.delete()
+                    newAmbient = TrackConstants.DEFAULT_AMBIENT_COLOR
+                    newCoverVersion = 0L
+                }
+                CoverUpdate.Keep -> {
+                    if (trackChanged && !coverFile.exists()) {
+                        newAmbient = TrackConstants.DEFAULT_AMBIENT_COLOR
+                        newCoverVersion = 0L
                     }
                 }
             }
-        } catch (_: Exception) {
-            emptyList()
+
+            val changed = prevKey != normKey ||
+                prefs[KEY_NOW_TITLE] != safeTitle ||
+                prefs[KEY_NOW_ARTIST] != safeArtist ||
+                prefs[KEY_NOW_PLAYING] != playing ||
+                prefs[KEY_NOW_AMBIENT] != newAmbient ||
+                prefs[KEY_NOW_COVER_VERSION] != newCoverVersion
+
+            if (changed) {
+                ctx.dataStore.edit { editPrefs ->
+                    editPrefs[KEY_NOW_TITLE] = safeTitle
+                    editPrefs[KEY_NOW_ARTIST] = safeArtist
+                    editPrefs[KEY_NOW_PLAYING] = playing
+                    editPrefs[KEY_NOW_AMBIENT] = newAmbient
+                    editPrefs[KEY_NOW_TRACK_KEY] = normKey
+                    editPrefs[KEY_NOW_COVER_VERSION] = newCoverVersion
+                    if (resolvedVideoId != null) {
+                        editPrefs[KEY_NOW_VIDEO_ID] = resolvedVideoId
+                    } else {
+                        editPrefs.remove(KEY_NOW_VIDEO_ID)
+                    }
+                }
+            }
+            changed
         }
     }
 
-    suspend fun saveDisplayedSlots(context: Context, tracks: List<TrackSuggestion>) {
-        val json = serializeTracksToJson(tracks.take(4))
-        context.dataStore.edit { it[KEY_CURRENT_SLOTS_JSON] = json }
+    suspend fun updatePlayingFlag(context: Context, playing: Boolean) = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        ioMutex.withLock {
+            ctx.dataStore.edit { prefs ->
+                prefs[KEY_NOW_PLAYING] = playing
+            }
+        }
     }
 
-    suspend fun getDisplayedSlots(context: Context, expectedStyle: String): List<TrackSuggestion> {
-        val raw = context.dataStore.data.first()[KEY_CURRENT_SLOTS_JSON]
-        val parsed = parseTracksFromJson(raw)
-        return if (parsed.isNotEmpty() && parsed.first().style == expectedStyle) parsed else emptyList()
+    suspend fun getCurrentTrackKeyAndCoverStatus(context: Context): Triple<String?, Boolean, Long> =
+        withContext(Dispatchers.IO) {
+            val prefs = appContext(context).dataStore.data.first()
+            val key = prefs[KEY_NOW_TRACK_KEY]
+            val version = prefs[KEY_NOW_COVER_VERSION] ?: 0L
+            Triple(key, version > 0L, version)
+        }
+
+    suspend fun getCurrentTitle(context: Context): String =
+        appContext(context).dataStore.data.first()[KEY_NOW_TITLE] ?: TrackConstants.DEFAULT_TITLE
+
+    suspend fun recordLaunchedTrack(context: Context, track: TrackSuggestion) = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        val normKey = TrackUtils.normalizeTrackKey(track.title, track.artist)
+        ioMutex.withLock {
+            ctx.dataStore.edit { prefs ->
+                prefs[KEY_LAUNCHED_KEY] = normKey
+                prefs[KEY_LAUNCHED_VIDEO_ID] = track.videoId
+            }
+        }
     }
 
-    fun cleanTrackQuery(rawTitle: String, rawArtist: String): String {
-        val cleanTitle = rawTitle
-            .replace(Regex("\\(.*?\\)|\\[.*?\\]"), "")
-            .replace("Official Video", "", ignoreCase = true)
-            .replace("Official Audio", "", ignoreCase = true)
-            .trim()
-        val cleanArtist = rawArtist.replace("- Topic", "").replace("VEVO", "").trim()
-        return if (cleanTitle.contains("-")) cleanTitle else "$cleanArtist$cleanTitle".trim()
+    suspend fun getActiveStyle(context: Context): String =
+        appContext(context).dataStore.data.first()[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
+
+    suspend fun toggleLikeCurrent(context: Context) = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        ioMutex.withLock {
+            ctx.dataStore.edit { prefs ->
+                val title = prefs[KEY_NOW_TITLE] ?: return@edit
+                if (title == TrackConstants.DEFAULT_TITLE) return@edit
+                val artist = prefs[KEY_NOW_ARTIST] ?: ""
+                val key = prefs[KEY_NOW_TRACK_KEY] ?: TrackUtils.normalizeTrackKey(title, artist)
+                val videoId = prefs[KEY_NOW_VIDEO_ID]
+                val updated = prefs[KEY_LIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
+                val alreadyLiked = key in updated || (videoId != null && videoId in updated)
+                if (alreadyLiked) {
+                    updated.remove(key)
+                    if (videoId != null) updated.remove(videoId)
+                } else {
+                    updated.add(key)
+                    if (videoId != null) updated.add(videoId)
+                }
+                prefs[KEY_LIKED_KEYS] = updated
+            }
+        }
+    }
+
+    suspend fun requestDislikeCurrent(context: Context) = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        ioMutex.withLock {
+            ctx.dataStore.edit { prefs ->
+                val title = prefs[KEY_NOW_TITLE] ?: return@edit
+                if (title == TrackConstants.DEFAULT_TITLE) return@edit
+                val artist = prefs[KEY_NOW_ARTIST] ?: ""
+                val key = prefs[KEY_NOW_TRACK_KEY] ?: TrackUtils.normalizeTrackKey(title, artist)
+                prefs[KEY_PENDING_DISLIKE_KEY] = key
+                prefs[KEY_PENDING_DISLIKE_TITLE] = title
+                val videoId = prefs[KEY_NOW_VIDEO_ID]
+                if (videoId != null) {
+                    prefs[KEY_PENDING_DISLIKE_VIDEO_ID] = videoId
+                } else {
+                    prefs.remove(KEY_PENDING_DISLIKE_VIDEO_ID)
+                }
+            }
+        }
+    }
+
+    suspend fun cancelPendingDislike(context: Context) = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        ioMutex.withLock {
+            ctx.dataStore.edit { prefs ->
+                prefs.remove(KEY_PENDING_DISLIKE_KEY)
+                prefs.remove(KEY_PENDING_DISLIKE_TITLE)
+                prefs.remove(KEY_PENDING_DISLIKE_VIDEO_ID)
+            }
+        }
+    }
+
+    /** Retourne true si le morceau exclu est celui actuellement en lecture. */
+    suspend fun confirmPendingDislike(context: Context): Boolean = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        ioMutex.withLock {
+            var shouldSkip = false
+            ctx.dataStore.edit { prefs ->
+                val pendingKey = prefs[KEY_PENDING_DISLIKE_KEY] ?: return@edit
+                val pendingVideoId = prefs[KEY_PENDING_DISLIKE_VIDEO_ID]
+                val currentKey = prefs[KEY_NOW_TRACK_KEY]
+                shouldSkip = currentKey == pendingKey
+
+                val disliked = prefs[KEY_DISLIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
+                disliked.add(pendingKey)
+                if (!pendingVideoId.isNullOrBlank()) disliked.add(pendingVideoId)
+                prefs[KEY_DISLIKED_KEYS] = disliked
+
+                val liked = prefs[KEY_LIKED_KEYS]?.toMutableSet()
+                if (liked != null) {
+                    liked.remove(pendingKey)
+                    if (!pendingVideoId.isNullOrBlank()) liked.remove(pendingVideoId)
+                    prefs[KEY_LIKED_KEYS] = liked
+                }
+
+                prefs.remove(KEY_PENDING_DISLIKE_KEY)
+                prefs.remove(KEY_PENDING_DISLIKE_TITLE)
+                prefs.remove(KEY_PENDING_DISLIKE_VIDEO_ID)
+            }
+            shouldSkip
+        }
+    }
+
+    /**
+     * Bascule immédiatement vers [newStyle] à partir du cache local (zéro réseau)
+     * et retourne true si un appel réseau ou téléchargement de pochettes est nécessaire.
+     */
+    suspend fun switchStyleLocally(context: Context, newStyle: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val ctx = appContext(context)
+            ioMutex.withLock {
+                val prefs = ctx.dataStore.data.first()
+                val disliked = prefs[KEY_DISLIKED_KEYS] ?: emptySet()
+                val liked = prefs[KEY_LIKED_KEYS] ?: emptySet()
+
+                val cachedSlots = loadSavedStyleSlots(ctx, newStyle).filter {
+                    it.videoId !in disliked && TrackUtils.normalizeTrackKey(it.title, it.artist) !in disliked
+                }
+                val pool = loadPoolFromDisk(ctx, newStyle)
+                val poolFile = stylePoolCacheFile(ctx, newStyle)
+                val poolExpired = !poolFile.exists() || (System.currentTimeMillis() - poolFile.lastModified() > POOL_MAX_AGE_MS)
+
+                val immediateSlots = when {
+                    cachedSlots.size == TrackConstants.SLOTS_COUNT -> cachedSlots
+                    pool.isNotEmpty() -> TrackUtils.selectSuggestions(pool, liked, disliked)
+                        .ifEmpty { TrackConstants.fallbackTracksFor(newStyle) }
+                    else -> TrackConstants.fallbackTracksFor(newStyle)
+                }
+
+                val missingArt = immediateSlots.any { !artCacheFile(ctx, it.videoId).exists() }
+                val needsWork = pool.isEmpty() || poolExpired || missingArt
+
+                val json = serializeTracksToJson(immediateSlots)
+                writeTextSafely(styleLastSlotsFile(ctx, newStyle), json)
+
+                ctx.dataStore.edit { editPrefs ->
+                    editPrefs[KEY_ACTIVE_STYLE] = newStyle
+                    editPrefs[KEY_CURRENT_SLOTS_JSON] = json
+                    editPrefs[KEY_SLOTS_VERSION] = System.currentTimeMillis()
+                    editPrefs[KEY_IS_REFRESHING] = needsWork
+                }
+                needsWork
+            }
+        }
+
+    suspend fun setRefreshing(context: Context, style: String, refreshing: Boolean) =
+        withContext(Dispatchers.IO) {
+            val ctx = appContext(context)
+            ioMutex.withLock {
+                val prefs = ctx.dataStore.data.first()
+                if (prefs[KEY_ACTIVE_STYLE] == style || !refreshing) {
+                    ctx.dataStore.edit { it[KEY_IS_REFRESHING] = refreshing }
+                }
+            }
+        }
+
+    suspend fun getSlotTrack(context: Context, index: Int): TrackSuggestion? =
+        withContext(Dispatchers.IO) {
+            val ctx = appContext(context)
+            val prefs = ctx.dataStore.data.first()
+            val activeStyle = prefs[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
+            val slots = parseTracksFromJson(prefs[KEY_CURRENT_SLOTS_JSON])
+                .filter { it.style == activeStyle }
+                .ifEmpty { loadSavedStyleSlots(ctx, activeStyle) }
+                .ifEmpty { TrackConstants.fallbackTracksFor(activeStyle) }
+            slots.getOrNull(index)
+        }
+
+    suspend fun refreshSuggestionsAndCovers(
+        context: Context,
+        style: String,
+        forceNetwork: Boolean,
+        isCancelled: () -> Boolean
+    ) = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        val initialPrefs = ctx.dataStore.data.first()
+        val disliked = initialPrefs[KEY_DISLIKED_KEYS] ?: emptySet()
+        val liked = initialPrefs[KEY_LIKED_KEYS] ?: emptySet()
+        val currentlyShownIds = parseTracksFromJson(initialPrefs[KEY_CURRENT_SLOTS_JSON])
+            .filter { it.style == style }
+            .map { it.videoId }
+            .toSet()
+
+        val poolFile = stylePoolCacheFile(ctx, style)
+        val existingPool = loadPoolFromDisk(ctx, style)
+        val poolExpired = !poolFile.exists() || (System.currentTimeMillis() - poolFile.lastModified() > POOL_MAX_AGE_MS)
+
+        var pool = existingPool
+        if ((forceNetwork || existingPool.isEmpty() || poolExpired) && isOnline(ctx)) {
+            val playlistId = TrackConstants.playlistIdFor(style)
+            val xml = httpGetString("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId")
+            val fetched = if (!xml.isNullOrBlank()) parseRssXml(xml, style) else emptyList()
+            if (fetched.isNotEmpty()) {
+                pool = fetched
+                ioMutex.withLock {
+                    writeTextSafely(poolFile, serializeTracksToJson(fetched))
+                }
+            }
+        }
+
+        if (isCancelled()) return@withContext
+
+        val sourcePool = if (pool.isNotEmpty()) pool else TrackConstants.fallbackTracksFor(style)
+        val selected = if (forceNetwork || currentlyShownIds.size < TrackConstants.SLOTS_COUNT) {
+            TrackUtils.selectSuggestions(
+                pool = sourcePool,
+                likedKeys = liked,
+                dislikedKeys = disliked,
+                excludeVideoIds = if (forceNetwork) currentlyShownIds else emptySet()
+            ).ifEmpty {
+                TrackUtils.selectSuggestions(TrackConstants.fallbackTracksFor(style), liked, emptySet())
+            }
+        } else {
+            val currentTracks = parseTracksFromJson(initialPrefs[KEY_CURRENT_SLOTS_JSON])
+                .filter { it.style == style }
+                .filter { it.videoId !in disliked && TrackUtils.normalizeTrackKey(it.title, it.artist) !in disliked }
+            if (currentTracks.size == TrackConstants.SLOTS_COUNT) {
+                currentTracks
+            } else {
+                TrackUtils.selectSuggestions(sourcePool, liked, disliked)
+                    .ifEmpty { TrackConstants.fallbackTracksFor(style) }
+            }
+        }
+
+        // Téléchargement parallèle des pochettes manquantes
+        coroutineScope {
+            selected.map { track ->
+                async(Dispatchers.IO) {
+                    if (!isCancelled()) {
+                        fetchAndCacheSquareAlbumArt(ctx, track)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        if (isCancelled()) return@withContext
+
+        ioMutex.withLock {
+            val latestStyle = ctx.dataStore.data.first()[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
+            if (latestStyle != style) return@withLock
+
+            val json = serializeTracksToJson(selected)
+            writeTextSafely(styleLastSlotsFile(ctx, style), json)
+            ctx.dataStore.edit { editPrefs ->
+                editPrefs[KEY_CURRENT_SLOTS_JSON] = json
+                editPrefs[KEY_SLOTS_VERSION] = System.currentTimeMillis()
+                editPrefs[KEY_IS_REFRESHING] = false
+            }
+        }
+    }
+
+    suspend fun downloadBitmapFromUrl(urlString: String): Bitmap? = withContext(Dispatchers.IO) {
+        downloadAndDecodeSquareBitmap(urlString)
+    }
+
+    private suspend fun fetchAndCacheSquareAlbumArt(context: Context, track: TrackSuggestion): Bitmap? =
+        withContext(Dispatchers.IO) {
+            loadCachedCover(context, track.videoId)?.let { return@withContext it }
+            if (!isOnline(context)) return@withContext null
+
+            val cacheFile = artCacheFile(context, track.videoId)
+            val query = TrackUtils.cleanTrackQuery(track.title, track.artist)
+            try {
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val jsonStr = httpGetString("https://itunes.apple.com/search?term=$encoded&entity=song&limit=1")
+                if (!jsonStr.isNullOrBlank()) {
+                    val results = JSONObject(jsonStr).optJSONArray("results")
+                    if (results != null && results.length() > 0) {
+                        val artUrl = results.optJSONObject(0)
+                            ?.optString("artworkUrl100")
+                            ?.replace("100x100bb", "300x300bb")
+                        if (!artUrl.isNullOrBlank()) {
+                            val bmp = downloadAndDecodeSquareBitmap(artUrl)
+                            if (bmp != null) {
+                                saveAndIndexCover(context, cacheFile, track.videoId, bmp)
+                                return@withContext bmp
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) { }
+
+            val fallbackBmp = downloadAndDecodeSquareBitmap(track.fallbackThumb) ?: return@withContext null
+            saveAndIndexCover(context, cacheFile, track.videoId, fallbackBmp)
+            fallbackBmp
+        }
+
+    private suspend fun saveAndIndexCover(context: Context, file: File, videoId: String, bmp: Bitmap) {
+        ioMutex.withLock {
+            if (saveBitmapAtomically(file, bmp)) {
+                coverMemoryCache.put("${videoId}@${file.lastModified()}", bmp)
+                pruneArtCache(context)
+            }
+        }
+    }
+
+    private fun loadCurrentCover(context: Context, coverVersion: Long): Bitmap? {
+        val cacheKey = "__current__@$coverVersion"
+        coverMemoryCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
+        val file = currentCoverFile(context)
+        if (!file.exists()) return null
+        return decodeSquareBitmapFromFile(file)?.also {
+            coverMemoryCache.put(cacheKey, it)
+        }
+    }
+
+    private fun loadCachedCover(context: Context, videoId: String): Bitmap? {
+        val file = artCacheFile(context, videoId)
+        if (!file.exists()) return null
+        val cacheKey = "${videoId}@${file.lastModified()}"
+        coverMemoryCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
+        return decodeSquareBitmapFromFile(file)?.also {
+            touchFile(file)
+            coverMemoryCache.put("${videoId}@${file.lastModified()}", it)
+        }
+    }
+
+    private fun decodeSquareBitmapFromFile(file: File): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, TrackConstants.COVER_SIZE_PX)
+            }
+            val raw = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+            val square = cropAndScaleToSquare(raw, TrackConstants.COVER_SIZE_PX)
+            if (square !== raw && !raw.isRecycled) raw.recycle()
+            square
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun downloadAndDecodeSquareBitmap(urlString: String): Bitmap? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3500
+                readTimeout = 3500
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val bytes = conn.inputStream.use { readBytesWithLimit(it, MAX_DOWNLOAD_BYTES) } ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, TrackConstants.COVER_SIZE_PX)
+            }
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+            val square = cropAndScaleToSquare(raw, TrackConstants.COVER_SIZE_PX)
+            if (square !== raw && !raw.isRecycled) raw.recycle()
+            square
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun readBytesWithLimit(input: InputStream, maxBytes: Int): ByteArray? {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private fun calculateInSampleSize(width: Int, height: Int, reqSize: Int): Int {
+        var inSampleSize = 1
+        val minSide = minOf(width, height)
+        if (minSide > reqSize) {
+            val half = minSide / 2
+            while ((half / inSampleSize) >= reqSize) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    fun cropAndScaleToSquare(source: Bitmap, targetSizePx: Int = TrackConstants.COVER_SIZE_PX): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= 0 || h <= 0) return source
+        val side = minOf(w, h)
+        val x = (w - side) / 2
+        val y = (h - side) / 2
+        val cropped = if (w == h) source else Bitmap.createBitmap(source, x, y, side, side)
+        val scaled = if (cropped.width == targetSizePx && cropped.height == targetSizePx) {
+            cropped
+        } else {
+            Bitmap.createScaledBitmap(cropped, targetSizePx, targetSizePx, true)
+        }
+        if (cropped !== source && cropped !== scaled && !cropped.isRecycled) {
+            cropped.recycle()
+        }
+        return scaled
+    }
+
+    private fun extractAmbientColor(bitmap: Bitmap): Int {
+        return try {
+            val palette = Palette.from(bitmap).generate()
+            val dominant = palette.getDarkVibrantColor(
+                palette.getDarkMutedColor(
+                    palette.getDominantColor(TrackConstants.DEFAULT_AMBIENT_COLOR)
+                )
+            )
+            val r = (Color.red(dominant) * 0.30f).toInt().coerceIn(14, 54)
+            val g = (Color.green(dominant) * 0.30f).toInt().coerceIn(14, 54)
+            val b = (Color.blue(dominant) * 0.30f).toInt().coerceIn(14, 54)
+            Color.rgb(r, g, b)
+        } catch (_: Exception) {
+            TrackConstants.DEFAULT_AMBIENT_COLOR
+        }
+    }
+
+    private fun isOnline(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun httpGetString(urlString: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun parseRssXml(xml: String, style: String): List<TrackSuggestion> {
@@ -289,11 +806,13 @@ object MusicRepository {
                     }
                     XmlPullParser.END_TAG -> {
                         if (parser.name == "entry" && insideEntry) {
-                            if (videoId.isNotBlank() && title.isNotBlank()) {
+                            val cleanId = videoId.trim()
+                            val cleanTitle = title.trim()
+                            if (cleanId.isNotBlank() && TrackUtils.isValidRssTitle(cleanTitle)) {
                                 list.add(
                                     TrackSuggestion(
-                                        videoId = videoId.trim(),
-                                        title = title.trim(),
+                                        videoId = cleanId,
+                                        title = cleanTitle,
                                         artist = author.trim().ifBlank { style },
                                         style = style
                                     )
@@ -310,172 +829,120 @@ object MusicRepository {
         return list
     }
 
-    suspend fun generateAndSaveSuggestions(
-        context: Context,
-        style: String,
-        forceNetwork: Boolean = false
-    ): List<TrackSuggestion> = withContext(Dispatchers.IO) {
-        val disliked = getDislikedIds(context)
-        val liked = getLikedIds(context)
-        val poolFile = stylePoolCacheFile(context, style)
-
-        var pool = if (!forceNetwork && poolFile.exists()) {
-            parseTracksFromJson(poolFile.readText())
-        } else {
-            emptyList()
+    private fun serializeTracksToJson(tracks: List<TrackSuggestion>): String {
+        val arr = JSONArray()
+        tracks.forEach { t ->
+            arr.put(
+                JSONObject().apply {
+                    put("videoId", t.videoId)
+                    put("title", t.title)
+                    put("artist", t.artist)
+                    put("style", t.style)
+                }
+            )
         }
-
-        if (pool.isEmpty() || forceNetwork) {
-            val playlistId = DEFAULT_PLAYLISTS[style] ?: DEFAULT_PLAYLISTS["Metal"]!!
-            val xml = httpGetString("https://www.youtube.com/feeds/videos.xml?playlist_id=$playlistId")
-            val fetched = if (!xml.isNullOrBlank()) parseRssXml(xml, style) else emptyList()
-            pool = if (fetched.isNotEmpty()) {
-                try {
-                    poolFile.writeText(serializeTracksToJson(fetched))
-                } catch (_: Exception) { }
-                fetched
-            } else {
-                getFallbackTracksByStyle(style)
-            }
-        }
-
-        val filtered = pool.filter {
-            val key = "${it.title.lowercase()}|${it.artist.lowercase()}"
-            !disliked.contains(it.videoId) && !disliked.contains(key)
-        }.ifEmpty { getFallbackTracksByStyle(style) }
-
-        val prioritized = filtered.sortedByDescending {
-            liked.contains(it.videoId) || liked.contains("${it.title.lowercase()}|${it.artist.lowercase()}")
-        }
-        val selected = prioritized.take(12).shuffled().take(4)
-        saveDisplayedSlots(context, selected)
-        selected
+        return arr.toString()
     }
 
-    suspend fun getOrFetchSquareAlbumArt(context: Context, track: TrackSuggestion): Bitmap? =
-        withContext(Dispatchers.IO) {
-            val cacheFile = File(context.cacheDir, "art_${track.videoId}.jpg")
-            if (cacheFile.exists()) {
-                BitmapFactory.decodeFile(cacheFile.absolutePath)?.let { return@withContext it }
-            }
-
-            val query = cleanTrackQuery(track.title, track.artist)
-            try {
-                val encoded = URLEncoder.encode(query, "UTF-8")
-                val jsonStr = httpGetString("https://itunes.apple.com/search?term=$encoded&entity=song&limit=1")
-                if (!jsonStr.isNullOrBlank()) {
-                    val results = JSONObject(jsonStr).getJSONArray("results")
-                    if (results.length() > 0) {
-                        val artUrl = results.getJSONObject(0)
-                            .getString("artworkUrl100")
-                            .replace("100x100bb", "300x300bb")
-                        val bmp = downloadRawBitmap(artUrl)
-                        if (bmp != null) {
-                            saveBitmapToCache(cacheFile, bmp)
-                            pruneArtCache(context)
-                            return@withContext bmp
-                        }
+    private fun parseTracksFromJson(raw: String?): List<TrackSuggestion> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val vId = obj.optString("videoId")
+                    val title = obj.optString("title")
+                    if (vId.isNotBlank() && title.isNotBlank()) {
+                        add(
+                            TrackSuggestion(
+                                videoId = vId,
+                                title = title,
+                                artist = obj.optString("artist"),
+                                style = obj.optString("style", TrackConstants.DEFAULT_STYLE)
+                            )
+                        )
                     }
                 }
-            } catch (_: Exception) { }
-
-            val raw = downloadRawBitmap(track.fallbackThumb) ?: return@withContext null
-            val size = minOf(raw.width, raw.height)
-            val x = (raw.width - size) / 2
-            val y = (raw.height - size) / 2
-            val square = Bitmap.createBitmap(raw, x, y, size, size)
-            saveBitmapToCache(cacheFile, square)
-            pruneArtCache(context)
-            square
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
+    }
+
+    private fun loadPoolFromDisk(context: Context, style: String): List<TrackSuggestion> {
+        return try {
+            val file = stylePoolCacheFile(context, style)
+            if (file.exists()) parseTracksFromJson(file.readText()) else emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun loadSavedStyleSlots(context: Context, style: String): List<TrackSuggestion> {
+        return try {
+            val file = styleLastSlotsFile(context, style)
+            if (file.exists()) parseTracksFromJson(file.readText()) else emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveBitmapAtomically(target: File, bmp: Bitmap): Boolean {
+        var tempFile: File? = null
+        return try {
+            val parent = target.parentFile ?: return false
+            tempFile = File.createTempFile("ytm_img_", ".tmp", parent)
+            FileOutputStream(tempFile).use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            }
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                if (tempFile != null && tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun writeTextSafely(target: File, content: String) {
+        var tempFile: File? = null
+        try {
+            val parent = target.parentFile ?: return
+            tempFile = File.createTempFile("ytm_txt_", ".tmp", parent)
+            tempFile.writeText(content)
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+            }
+        } catch (_: Exception) {
+            // Best effort
+        } finally {
+            try {
+                if (tempFile != null && tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun touchFile(file: File) {
+        try {
+            file.setLastModified(System.currentTimeMillis())
+        } catch (_: Exception) { }
+    }
 
     private fun pruneArtCache(context: Context) {
         try {
-            val files = context.cacheDir.listFiles { f -> f.name.startsWith("art_") && f.name.endsWith(".jpg") }
-                ?: return
+            val files = context.cacheDir.listFiles { f ->
+                f.name.startsWith("art_") && f.name.endsWith(".jpg")
+            } ?: return
             if (files.size > MAX_CACHE_FILES) {
                 files.sortedBy { it.lastModified() }
                     .take(files.size - MAX_CACHE_FILES)
                     .forEach { it.delete() }
             }
         } catch (_: Exception) { }
-    }
-
-    private fun httpGetString(urlString: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 3000
-                readTimeout = 3000
-                setRequestProperty("User-Agent", "Mozilla/5.0")
-            }
-            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } else null
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun downloadRawBitmap(urlString: String): Bitmap? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2500
-                readTimeout = 2500
-            }
-            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
-            } else null
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun saveBitmapToCache(file: File, bmp: Bitmap) {
-        try {
-            val tempFile = File(file.parent, "${file.name}.tmp")
-            FileOutputStream(tempFile).use { out ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
-            }
-            tempFile.renameTo(file)
-        } catch (_: Exception) { }
-    }
-
-    fun getFallbackTracksByStyle(style: String): List<TrackSuggestion> = when (style) {
-        "Metal" -> listOf(
-            TrackSuggestion("E0ozmU9cJDg", "Master of Puppets", "Metallica", style),
-            TrackSuggestion("xnKhsTXoKCI", "Painkiller", "Judas Priest", style),
-            TrackSuggestion("delg2p7_f3w", "Fear of the Dark", "Iron Maiden", style),
-            TrackSuggestion("CSvFpBOe8eY", "Chop Suey!", "System Of A Down", style)
-        )
-        "Rock classique" -> listOf(
-            TrackSuggestion("fJ9rUzIMcZQ", "Bohemian Rhapsody", "Queen", style),
-            TrackSuggestion("QkF3oxziUI4", "Stairway to Heaven", "Led Zeppelin", style),
-            TrackSuggestion("1w7OgIMMRc4", "Sweet Child O' Mine", "Guns N' Roses", style),
-            TrackSuggestion("u9Dg-g7t2l4", "Wish You Were Here", "Pink Floyd", style)
-        )
-        "Jazz" -> listOf(
-            TrackSuggestion("zqNTltOGh5c", "So What", "Miles Davis", style),
-            TrackSuggestion("vmDDOFXSgAs", "Take Five", "Dave Brubeck", style),
-            TrackSuggestion("30FTr6G53VU", "Giant Steps", "John Coltrane", style),
-            TrackSuggestion("c5QfXjsoudU", "Autumn Leaves", "Chet Baker", style)
-        )
-        "Electro" -> listOf(
-            TrackSuggestion("FGBhQbmPwH8", "One More Time", "Daft Punk", style),
-            TrackSuggestion("gCYcHz2k5x0", "Animals", "Martin Garrix", style),
-            TrackSuggestion("IcrbM1l_BoI", "Wake Me Up", "Avicii", style),
-            TrackSuggestion("y6120QOlsfU", "Sandstorm", "Darude", style)
-        )
-        else -> listOf(
-            TrackSuggestion("K5KAc5CoCuk", "Dernière Danse", "Indila", style),
-            TrackSuggestion("oiKj0Z_Xnjc", "Papaoutai", "Stromae", style),
-            TrackSuggestion("zYxkezBw82Y", "La Bohème", "Charles Aznavour", style),
-            TrackSuggestion("7-uothzTaaQ", "L'Aventurier", "Indochine", style)
-        )
     }
 }
