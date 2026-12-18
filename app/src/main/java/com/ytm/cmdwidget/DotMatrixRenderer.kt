@@ -4,11 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import java.text.Normalizer
 import kotlin.math.ceil
 
 object DotMatrixRenderer {
 
-    // Grille 5x7 nette (1 = point allumé, 0 = éteint)
+    private const val CHAR_COLS = 5
+    private const val CHAR_ROWS = 7
+
     private val FONT_5X7: Map<Char, Array<String>> = mapOf(
         'A' to arrayOf("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
         'B' to arrayOf("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
@@ -47,50 +50,180 @@ object DotMatrixRenderer {
         '8' to arrayOf("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
         '9' to arrayOf("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
         '-' to arrayOf("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+        '_' to arrayOf("00000", "00000", "00000", "00000", "00000", "00000", "11111"),
         '.' to arrayOf("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+        ',' to arrayOf("00000", "00000", "00000", "00000", "00100", "00100", "01000"),
+        ':' to arrayOf("00000", "00100", "00100", "00000", "00100", "00100", "00000"),
+        ';' to arrayOf("00000", "00100", "00100", "00000", "00100", "00100", "01000"),
+        '!' to arrayOf("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
+        '?' to arrayOf("01110", "10001", "00001", "00010", "00100", "00000", "00100"),
         '\'' to arrayOf("00100", "00100", "01000", "00000", "00000", "00000", "00000"),
+        '"' to arrayOf("01010", "01010", "00000", "00000", "00000", "00000", "00000"),
+        '&' to arrayOf("01100", "10010", "10100", "01000", "10101", "10010", "01101"),
+        '(' to arrayOf("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
+        ')' to arrayOf("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
+        '/' to arrayOf("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
+        '+' to arrayOf("00000", "00100", "00100", "11111", "00100", "00100", "00000"),
+        '#' to arrayOf("01010", "11111", "01010", "01010", "11111", "01010", "00000"),
+        '*' to arrayOf("00000", "00100", "10101", "01110", "10101", "00100", "00000"),
         ' ' to arrayOf("00000", "00000", "00000", "00000", "00000", "00000", "00000")
     )
 
-    /**
-     * Rend un texte dot-matrix ultra net, aligné sur des pixels entiers.
-     */
+    private val UNKNOWN_GLYPH = arrayOf(
+        "11111", "10001", "10001", "10101", "10001", "10001", "11111"
+    )
+
+    private enum class TopAccent(val rows: Array<String>) {
+        NONE(arrayOf("00000", "00000")),
+        ACUTE(arrayOf("00010", "00100")),
+        GRAVE(arrayOf("01000", "00100")),
+        CIRCUMFLEX(arrayOf("00100", "01010")),
+        DIAERESIS(arrayOf("00000", "01010")),
+        TILDE(arrayOf("01001", "10110"))
+    }
+
+    private val CEDILLA_ROWS = arrayOf("00100", "01000")
+
+    private data class DotGlyph(
+        val base: Char,
+        val topAccent: TopAccent = TopAccent.NONE,
+        val hasCedilla: Boolean = false
+    )
+
+    private fun toGlyphs(rawText: String, preserveAccents: Boolean): List<DotGlyph> {
+        val cleaned = rawText.trim().ifEmpty { " " }
+        val result = mutableListOf<DotGlyph>()
+        var i = 0
+        while (i < cleaned.length) {
+            val ch = cleaned[i]
+            if (ch.isWhitespace() || ch == '\u00A0') {
+                result.add(DotGlyph(' '))
+                i++
+                continue
+            }
+            when (ch) {
+                'Æ', 'æ' -> {
+                    result.add(DotGlyph('A'))
+                    result.add(DotGlyph('E'))
+                    i++
+                    continue
+                }
+                'Œ', 'œ' -> {
+                    result.add(DotGlyph('O'))
+                    result.add(DotGlyph('E'))
+                    i++
+                    continue
+                }
+                'ß' -> {
+                    result.add(DotGlyph('S'))
+                    result.add(DotGlyph('S'))
+                    i++
+                    continue
+                }
+                '’', '‘', '`' -> {
+                    result.add(DotGlyph('\''))
+                    i++
+                    continue
+                }
+                '“', '”', '«', '»' -> {
+                    result.add(DotGlyph('"'))
+                    i++
+                    continue
+                }
+                '–', '—', '−' -> {
+                    result.add(DotGlyph('-'))
+                    i++
+                    continue
+                }
+                '…' -> {
+                    result.add(DotGlyph('.'))
+                    result.add(DotGlyph('.'))
+                    result.add(DotGlyph('.'))
+                    i++
+                    continue
+                }
+            }
+
+            val nfd = Normalizer.normalize(ch.uppercase(), Normalizer.Form.NFD)
+            val baseChar = nfd.firstOrNull() ?: ' '
+            var topAccent = TopAccent.NONE
+            var hasCedilla = false
+
+            fun consumeMark(mark: Char) {
+                if (!preserveAccents) return
+                when (mark) {
+                    '\u0301' -> topAccent = TopAccent.ACUTE
+                    '\u0300' -> topAccent = TopAccent.GRAVE
+                    '\u0302' -> topAccent = TopAccent.CIRCUMFLEX
+                    '\u0308' -> topAccent = TopAccent.DIAERESIS
+                    '\u0303' -> topAccent = TopAccent.TILDE
+                    '\u0327' -> hasCedilla = true
+                }
+            }
+
+            for (mIdx in 1 until nfd.length) {
+                consumeMark(nfd[mIdx])
+            }
+            var nextIdx = i + 1
+            while (nextIdx < cleaned.length &&
+                Character.getType(cleaned[nextIdx]) == Character.NON_SPACING_MARK.toInt()
+            ) {
+                consumeMark(cleaned[nextIdx])
+                nextIdx++
+            }
+            i = nextIdx
+
+            result.add(DotGlyph(baseChar, topAccent, hasCedilla))
+        }
+        return result
+    }
+
     fun renderTitleBitmap(
         context: Context,
         rawText: String,
         maxWidthDp: Float,
         textColor: Int,
-        offDotColor: Int = 0x00000000
+        offDotColor: Int = 0x00000000,
+        preserveAccents: Boolean = true
     ): Bitmap {
         val density = context.resources.displayMetrics.density
-        val text = rawText.uppercase().trim().ifEmpty { " " }
+        val allGlyphs = toGlyphs(rawText, preserveAccents)
 
-        // Dimensions entières en pixels pour éviter tout flou de sous-pixel
         val maxWidthPx = (maxWidthDp * density).toInt().coerceAtLeast(1)
         val dotPx = ceil(density * 1.15f).toInt().coerceAtLeast(2)
         val gapPx = ceil(density * 0.55f).toInt().coerceAtLeast(1)
         val cellPx = dotPx + gapPx
-        val charCols = 5
-        val charRows = 7
         val charSpacingPx = dotPx + gapPx * 2
 
-        val singleCharWidthPx = charCols * cellPx - gapPx
-        val totalTextWidthPx = text.length * (singleCharWidthPx + charSpacingPx) - charSpacingPx
-        val heightPx = charRows * cellPx - gapPx
+        val accDotPx = (dotPx - 1).coerceAtLeast(2)
+        val accGapPx = (gapPx - 1).coerceAtLeast(1)
+        val accSepPx = gapPx + 1
+        val accOffsetPx = (dotPx - accDotPx) / 2
 
-        // Tronque proprement avec ".." si le titre dépasse la largeur dispo
-        val visibleText = if (totalTextWidthPx <= maxWidthPx) {
-            text
+        val singleCharWidthPx = CHAR_COLS * cellPx - gapPx
+        val fitCount = ((maxWidthPx + charSpacingPx) / (singleCharWidthPx + charSpacingPx))
+            .coerceAtLeast(1)
+
+        val visibleGlyphs = if (allGlyphs.size <= fitCount) {
+            allGlyphs
+        } else if (fitCount >= 2) {
+            allGlyphs.take(fitCount - 1) + DotGlyph('.')
         } else {
-            val fitCount = ((maxWidthPx + charSpacingPx) / (singleCharWidthPx + charSpacingPx))
-                .coerceAtLeast(2)
-            text.take(fitCount - 1) + "."
+            allGlyphs.take(1)
         }
 
-        val finalWidthPx = (visibleText.length * (singleCharWidthPx + charSpacingPx) - charSpacingPx)
-            .coerceIn(1, maxWidthPx)
+        val hasTopAccent = visibleGlyphs.any { it.topAccent != TopAccent.NONE }
+        val hasCedilla = visibleGlyphs.any { it.hasCedilla }
 
-        val bitmap = Bitmap.createBitmap(finalWidthPx, heightPx, Bitmap.Config.ARGB_8888)
+        val topBandPx = if (hasTopAccent) accDotPx * 2 + accGapPx + accSepPx else 0
+        val bodyHeightPx = CHAR_ROWS * cellPx - gapPx
+        val bottomBandPx = if (hasCedilla) accSepPx + accDotPx * 2 + accGapPx else 0
+
+        val totalWidthPx = (visibleGlyphs.size * (singleCharWidthPx + charSpacingPx) - charSpacingPx)
+            .coerceIn(1, maxWidthPx)
+        val totalHeightPx = topBandPx + bodyHeightPx + bottomBandPx
+
+        val bitmap = Bitmap.createBitmap(totalWidthPx, totalHeightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 
         val onPaint = Paint().apply {
@@ -105,17 +238,36 @@ object DotMatrixRenderer {
             color = offDotColor
             style = Paint.Style.FILL
         }
+        val drawOffDots = offDotColor ushr 24 != 0
 
         var cursorX = 0
-        for (ch in visibleText) {
-            val glyph = FONT_5X7[ch] ?: FONT_5X7[' ']!!
-            for (row in 0 until charRows) {
-                val y = row * cellPx
-                val line = glyph[row]
-                for (col in 0 until charCols) {
+        for (glyph in visibleGlyphs) {
+            if (hasTopAccent && glyph.topAccent != TopAccent.NONE) {
+                for (row in 0 until 2) {
+                    val y = row * (accDotPx + accGapPx)
+                    val line = glyph.topAccent.rows[row]
+                    for (col in 0 until CHAR_COLS) {
+                        if (line[col] == '1') {
+                            val x = cursorX + col * cellPx + accOffsetPx
+                            canvas.drawRect(
+                                x.toFloat(),
+                                y.toFloat(),
+                                (x + accDotPx).toFloat(),
+                                (y + accDotPx).toFloat(),
+                                onPaint
+                            )
+                        }
+                    }
+                }
+            }
+
+            val bodyRows = FONT_5X7[glyph.base] ?: UNKNOWN_GLYPH
+            for (row in 0 until CHAR_ROWS) {
+                val y = topBandPx + row * cellPx
+                val line = bodyRows[row]
+                for (col in 0 until CHAR_COLS) {
                     val x = cursorX + col * cellPx
-                    val isOn = line[col] == '1'
-                    if (isOn) {
+                    if (line[col] == '1') {
                         canvas.drawRect(
                             x.toFloat(),
                             y.toFloat(),
@@ -123,7 +275,7 @@ object DotMatrixRenderer {
                             (y + dotPx).toFloat(),
                             onPaint
                         )
-                    } else if (offDotColor ushr 24 != 0) {
+                    } else if (drawOffDots) {
                         canvas.drawRect(
                             x.toFloat(),
                             y.toFloat(),
@@ -134,6 +286,27 @@ object DotMatrixRenderer {
                     }
                 }
             }
+
+            if (hasCedilla && glyph.hasCedilla) {
+                val baseY = topBandPx + bodyHeightPx + accSepPx
+                for (row in 0 until 2) {
+                    val y = baseY + row * (accDotPx + accGapPx)
+                    val line = CEDILLA_ROWS[row]
+                    for (col in 0 until CHAR_COLS) {
+                        if (line[col] == '1') {
+                            val x = cursorX + col * cellPx + accOffsetPx
+                            canvas.drawRect(
+                                x.toFloat(),
+                                y.toFloat(),
+                                (x + accDotPx).toFloat(),
+                                (y + accDotPx).toFloat(),
+                                onPaint
+                            )
+                        }
+                    }
+                }
+            }
+
             cursorX += singleCharWidthPx + charSpacingPx
         }
 
