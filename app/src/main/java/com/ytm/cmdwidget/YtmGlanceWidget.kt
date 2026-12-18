@@ -245,9 +245,10 @@ class YtmGlanceWidget : GlanceAppWidget() {
         borderColor: Color
     ) {
         val widgetSize = LocalSize.current
-        val maxFromWidth = (widgetSize.width.value - 40f) / 4f
-        val maxFromHeight = widgetSize.height.value - 202f
-        val coverSizeDp = minOf(maxFromWidth, maxFromHeight).coerceIn(52f, 86f).dp
+        val maxFromWidth = (widgetSize.width.value - 38f) / 4f
+        val maxFromHeight = widgetSize.height.value - 234f
+        val coverSizeDp = minOf(maxFromWidth, maxFromHeight).coerceIn(46f, 86f).dp
+
 
         Column(
             modifier = GlanceModifier
@@ -315,9 +316,24 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
                         Spacer(modifier = GlanceModifier.height(6.dp))
 
-                        Row(
-                            modifier = GlanceModifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                    Row(
+                        modifier = GlanceModifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        for (index in 0 until TrackConstants.SLOTS_COUNT) {
+                            if (index > 0) Spacer(modifier = GlanceModifier.width(5.dp))
+                            CoverSlot(
+                                item = state.suggestions.getOrNull(index),
+                                slotIndex = index,
+                                coverSizeDp = coverSizeDp,
+                                pillColor = pillColor,
+                                cmdGreenText = cmdGreenText,
+                                textPrimary = textPrimary,
+                                textMuted = textMuted
+                            )
+                        }
+                    }
+
                         ) {
                             AlbumArtBox(
                                 playback = state.playback,
@@ -611,13 +627,15 @@ class YtmGlanceWidget : GlanceAppWidget() {
         }
     }
 
-    @Composable
-    private fun CoverSlot(
+       @Composable
+       private fun RowScope.CoverSlot(
         item: Pair<TrackSuggestion, Bitmap?>?,
         slotIndex: Int,
         coverSizeDp: Dp,
         pillColor: Color,
-        cmdGreenText: Color
+        cmdGreenText: Color,
+        textPrimary: Color,
+        textMuted: Color
     ) {
         val track = item?.first
         val bmp = item?.second
@@ -631,40 +649,74 @@ class YtmGlanceWidget : GlanceAppWidget() {
             GlanceModifier
         }
 
-        Box(
+        Column(
             modifier = GlanceModifier
-                .size(coverSizeDp)
+                .defaultWeight()
+                .wrapContentHeight()
                 .then(clickModifier),
-            contentAlignment = Alignment.Center
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (bmp != null && track != null) {
-                Image(
-                    provider = ImageProvider(bmp),
-                    contentDescription = "${track.title} — ${track.artist}",
-                    contentScale = ContentScale.Crop,
-                    modifier = GlanceModifier
-                        .fillMaxSize()
-                        .cornerRadius(12.dp)
-                )
-            } else {
-                Box(
-                    modifier = GlanceModifier
-                        .fillMaxSize()
-                        .background(pillColor)
-                        .cornerRadius(12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "▶",
-                        style = TextStyle(
-                            color = ColorProvider(cmdGreenText),
-                            fontSize = 16.sp
-                        )
+            Box(
+                modifier = GlanceModifier.size(coverSizeDp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (bmp != null && track != null) {
+                    Image(
+                        provider = ImageProvider(bmp),
+                        contentDescription = "${track.title} — ${track.artist}",
+                        contentScale = ContentScale.Crop,
+                        modifier = GlanceModifier
+                            .fillMaxSize()
+                            .cornerRadius(12.dp)
                     )
+                } else {
+                    Box(
+                        modifier = GlanceModifier
+                            .fillMaxSize()
+                            .background(pillColor)
+                            .cornerRadius(12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "▶",
+                            style = TextStyle(
+                                color = ColorProvider(cmdGreenText),
+                                fontSize = 16.sp
+                            )
+                        )
+                    }
                 }
             }
+
+            Spacer(modifier = GlanceModifier.height(4.dp))
+
+            Text(
+                text = track?.title.orEmpty(),
+                modifier = GlanceModifier.fillMaxWidth(),
+                maxLines = 1,
+                style = TextStyle(
+                    color = ColorProvider(textPrimary),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center
+                )
+            )
+
+            Text(
+                text = track?.artist.orEmpty(),
+                modifier = GlanceModifier.fillMaxWidth(),
+                maxLines = 1,
+                style = TextStyle(
+                    color = ColorProvider(textMuted),
+                    fontSize = 8.sp,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center
+                )
+            )
         }
     }
+
 
     @Composable
     private fun IconActionPill(
