@@ -34,6 +34,11 @@ data class StylePreset(
     val badgeLabel: String
 )
 
+data class DeezerGenreTag(
+    val id: Long,
+    val name: String
+)
+
 data class SeedTrack(
     val key: String,
     val title: String,
@@ -55,7 +60,7 @@ data class WidgetConfig(
     val styles: List<StyleConfig> = WidgetConfigStore.DEFAULT_STYLES,
     val seeds: List<SeedTrack> = emptyList(),
     val preserveDotAccents: Boolean = true,
-    val dynamicAppTint: Boolean = true
+    val dynamicAppTint: Boolean = false
 ) {
     fun enabledStyles(): List<StyleConfig> =
         styles.filter { it.enabled }
@@ -65,6 +70,12 @@ data class WidgetConfig(
 
     fun findStyle(id: String?): StyleConfig? =
         if (id.isNullOrBlank()) null else styles.firstOrNull { it.id == id }
+
+    fun seedsForStyle(styleId: String?): List<SeedTrack> {
+        val target = styleId?.takeIf { it.isNotBlank() }
+        return seeds.filter { it.styleId?.takeIf { s -> s.isNotBlank() } == target }
+            .sortedByDescending { it.addedAt }
+    }
 }
 
 object WidgetConfigStore {
@@ -73,11 +84,15 @@ object WidgetConfigStore {
     const val MIN_ACTIVE_STYLES = 1
     const val MAX_CHIP_LABEL_LEN = 7
     const val MAX_BADGE_LABEL_LEN = 24
+    const val MAX_SEEDS_PER_STYLE = 10
+    // Conservé temporairement pour ne pas casser MainActivity avant mise à jour
     const val MAX_SEEDS = 80
 
+    private const val GLOBAL_SEED_BUCKET = "__global__"
     private const val CONFIG_FILE = "widget_config.json"
     private const val MAX_HTTP_BYTES = 512 * 1024
     private const val MAX_IMG_BYTES = 1024 * 1024
+    private const val GENRES_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
 
     val DEFAULT_STYLES: List<StyleConfig> = listOf(
         StyleConfig("metal", "metal", "METAL", "METAL", true, 0),
@@ -115,6 +130,11 @@ object WidgetConfigStore {
     private var loaded = false
     private val stateFlow = MutableStateFlow(WidgetConfig())
 
+    @Volatile
+    private var cachedDeezerGenres: List<DeezerGenreTag> = emptyList()
+    @Volatile
+    private var cachedGenresAtMs: Long = 0L
+
     fun observe(context: Context): StateFlow<WidgetConfig> {
         ensureLoaded(context.applicationContext)
         return stateFlow.asStateFlow()
@@ -133,6 +153,12 @@ object WidgetConfigStore {
 
     fun resolveBadgeLabel(context: Context, styleId: String, fallback: String): String =
         get(context).findStyle(styleId)?.badgeLabel ?: fallback
+
+    fun seedCountForStyle(config: WidgetConfig, styleId: String?): Int =
+        config.seedsForStyle(styleId).size
+
+    fun canAddSeedForStyle(config: WidgetConfig, styleId: String?): Boolean =
+        seedCountForStyle(config, styleId) < MAX_SEEDS_PER_STYLE
 
     fun sanitizeChipLabel(raw: String): String =
         raw.trim()
@@ -160,13 +186,14 @@ object WidgetConfigStore {
     }
 
     fun buildSeedKey(title: String, artist: String): String {
-        fun clean(s: String): String =
-            Normalizer.normalize(s.lowercase(Locale.ROOT).trim(), Normalizer.Form.NFD)
-                .replace(Regex("\\p{Mn}+"), "")
-                .replace(Regex("[^a-z0-9]+"), " ")
-                .trim()
-        return "${clean(artist)}::${clean(title)}"
+        return "${normalizeForMatch(artist)}::${normalizeForMatch(title)}"
     }
+
+    private fun normalizeForMatch(raw: String): String =
+        Normalizer.normalize(raw.lowercase(Locale.ROOT).trim(), Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
 
     fun normalizeStyles(styles: List<StyleConfig>): List<StyleConfig> {
         if (styles.isEmpty()) return DEFAULT_STYLES
@@ -204,14 +231,24 @@ object WidgetConfigStore {
         }
     }
 
+    fun normalizeSeeds(seeds: List<SeedTrack>): List<SeedTrack> {
+        val cleaned = seeds
+            .filter { it.key.isNotBlank() && it.title.isNotBlank() }
+            .distinctBy { it.key }
+        return cleaned
+            .groupBy { it.styleId?.takeIf { id -> id.isNotBlank() } ?: GLOBAL_SEED_BUCKET }
+            .values
+            .flatMap { bucket ->
+                bucket.sortedByDescending { it.addedAt }.take(MAX_SEEDS_PER_STYLE)
+            }
+            .sortedByDescending { it.addedAt }
+    }
+
     fun save(context: Context, config: WidgetConfig): WidgetConfig {
         val appCtx = context.applicationContext
         val normalized = config.copy(
             styles = normalizeStyles(config.styles),
-            seeds = config.seeds
-                .filter { it.key.isNotBlank() && it.title.isNotBlank() }
-                .distinctBy { it.key }
-                .take(MAX_SEEDS)
+            seeds = normalizeSeeds(config.seeds)
         )
         synchronized(lock) {
             writeConfigLocked(appCtx, normalized)
@@ -232,6 +269,83 @@ object WidgetConfigStore {
             val parsed = parseConfig(JSONObject(rawJson))
             save(context, parsed)
         }
+
+    suspend fun fetchDeezerGenres(forceRefresh: Boolean = false): List<DeezerGenreTag> =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val cached = cachedDeezerGenres
+            if (!forceRefresh && cached.isNotEmpty() && (now - cachedGenresAtMs) < GENRES_CACHE_TTL_MS) {
+                return@withContext cached
+            }
+            val json = httpGetString("https://api.deezer.com/genre")
+                ?: return@withContext cached
+            val parsed = try {
+                val arr = JSONObject(json).optJSONArray("data") ?: return@withContext cached
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optLong("id", 0L)
+                        val name = obj.optString("name").trim()
+                        if (id > 0L && name.isNotBlank()) {
+                            add(DeezerGenreTag(id = id, name = name))
+                        }
+                    }
+                }.distinctBy { normalizeForMatch(it.name) }
+                    .sortedBy { it.name.lowercase(Locale.FRENCH) }
+            } catch (_: Exception) {
+                cached
+            }
+            if (parsed.isNotEmpty()) {
+                cachedDeezerGenres = parsed
+                cachedGenresAtMs = now
+            }
+            parsed
+        }
+
+    fun suggestStyleTags(
+        query: String,
+        deezerGenres: List<DeezerGenreTag> = cachedDeezerGenres,
+        limit: Int = 8
+    ): List<StylePreset> {
+        val normQuery = normalizeForMatch(query)
+        val seen = mutableSetOf<String>()
+        val all = buildList {
+            STYLE_PRESETS.forEach { preset ->
+                val key = normalizeForMatch(preset.apiQuery)
+                if (key.isNotBlank() && seen.add(key)) add(preset)
+            }
+            deezerGenres.forEach { genre ->
+                val key = normalizeForMatch(genre.name)
+                if (key.isNotBlank() && seen.add(key)) {
+                    add(
+                        StylePreset(
+                            apiQuery = genre.name.lowercase(Locale.ROOT),
+                            chipLabel = sanitizeChipLabel(genre.name).ifBlank { "STYLE" },
+                            badgeLabel = sanitizeBadgeLabel(genre.name).ifBlank { "STYLE" }
+                        )
+                    )
+                }
+            }
+        }
+        if (normQuery.isBlank()) return all.take(limit)
+
+        return all
+            .mapNotNull { preset ->
+                val q = normalizeForMatch(preset.apiQuery)
+                val b = normalizeForMatch(preset.badgeLabel)
+                val c = normalizeForMatch(preset.chipLabel)
+                val rank = when {
+                    q == normQuery || b == normQuery -> 0
+                    q.startsWith(normQuery) || b.startsWith(normQuery) || c.startsWith(normQuery) -> 1
+                    q.contains(normQuery) || b.contains(normQuery) || c.contains(normQuery) -> 2
+                    else -> return@mapNotNull null
+                }
+                rank to preset
+            }
+            .sortedWith(compareBy<Pair<Int, StylePreset>> { it.first }.thenBy { it.second.badgeLabel })
+            .map { it.second }
+            .take(limit)
+    }
 
     suspend fun searchDeezerTracks(query: String, limit: Int = 10): List<DeezerTrackHit> =
         withContext(Dispatchers.IO) {
@@ -418,7 +532,7 @@ object WidgetConfigStore {
             styles = normalizeStyles(styles),
             seeds = seeds,
             preserveDotAccents = obj.optBoolean("preserveDotAccents", true),
-            dynamicAppTint = obj.optBoolean("dynamicAppTint", true)
+            dynamicAppTint = obj.optBoolean("dynamicAppTint", false)
         )
     }
 
