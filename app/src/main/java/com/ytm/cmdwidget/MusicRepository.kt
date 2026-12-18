@@ -706,4 +706,298 @@ object MusicRepository {
         var total = 0
         while (true) {
             val read = input.read(buffer)
-            if
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private fun calculateInSampleSize(width: Int, height: Int, reqSize: Int): Int {
+        var inSampleSize = 1
+        val minSide = minOf(width, height)
+        if (minSide > reqSize) {
+            val half = minSide / 2
+            while ((half / inSampleSize) >= reqSize) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    fun cropAndScaleToSquare(source: Bitmap, targetSizePx: Int = TrackConstants.COVER_SIZE_PX): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= 0 || h <= 0) return source
+        val side = minOf(w, h)
+        val x = (w - side) / 2
+        val y = (h - side) / 2
+        val cropped = if (w == h) source else Bitmap.createBitmap(source, x, y, side, side)
+        val scaled = if (cropped.width == targetSizePx && cropped.height == targetSizePx) {
+            cropped
+        } else {
+            Bitmap.createScaledBitmap(cropped, targetSizePx, targetSizePx, true)
+        }
+        if (cropped !== source && cropped !== scaled && !cropped.isRecycled) {
+            cropped.recycle()
+        }
+        return scaled
+    }
+
+    private fun extractAmbientColor(bitmap: Bitmap): Int {
+        return try {
+            val palette = Palette.from(bitmap).generate()
+            // Priorise les teintes vibrantes pour un vrai fond ambiant visible même sur pochettes sombres
+            val baseColor = listOfNotNull(
+                palette.vibrantSwatch,
+                palette.darkVibrantSwatch,
+                palette.dominantSwatch,
+                palette.mutedSwatch,
+                palette.lightVibrantSwatch,
+                palette.darkMutedSwatch
+            ).firstOrNull()?.rgb ?: TrackConstants.DEFAULT_AMBIENT_COLOR
+
+            val hsv = FloatArray(3)
+            Color.colorToHSV(baseColor, hsv)
+
+            if (hsv[1] < 0.15f) {
+                // Pochette noir & blanc / neutre : gris anthracite propre
+                Color.rgb(31, 31, 31)
+            } else {
+                val hue = hsv[0]
+                hsv[1] = (hsv[1] * 1.15f).coerceIn(0.32f, 0.72f)
+                // Équilibre la luminosité perçue selon la teinte pour garder un contraste net
+                hsv[2] = when (hue) {
+                    in 40f..165f -> 0.25f   // Jaune / olive / vert
+                    in 165f..210f -> 0.30f  // Cyan / turquoise
+                    else -> 0.34f           // Rouge / orange / bleu / violet / magenta
+                }
+                Color.HSVToColor(hsv)
+            }
+        } catch (_: Exception) {
+            TrackConstants.DEFAULT_AMBIENT_COLOR
+        }
+    }
+
+    private fun deriveBorderColor(ambientColor: Int): Int {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(ambientColor, hsv)
+        hsv[2] = (hsv[2] + 0.13f).coerceAtMost(0.50f)
+        hsv[1] = (hsv[1] * 0.85f).coerceIn(0f, 0.70f)
+        return Color.HSVToColor(hsv)
+    }
+
+    private fun derivePillColor(ambientColor: Int): Int {
+        val r = (Color.red(ambientColor) * 0.42f).toInt().coerceIn(10, 42)
+        val g = (Color.green(ambientColor) * 0.42f).toInt().coerceIn(10, 42)
+        val b = (Color.blue(ambientColor) * 0.42f).toInt().coerceIn(10, 42)
+        return Color.rgb(r, g, b)
+    }
+
+    private fun isOnline(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun httpGetString(urlString: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun parseRssXml(xml: String, style: String): List<TrackSuggestion> {
+        val list = mutableListOf<TrackSuggestion>()
+        try {
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setInput(StringReader(xml))
+
+            var eventType = parser.eventType
+            var insideEntry = false
+            var currentTag = ""
+            var videoId = ""
+            var title = ""
+            var author = ""
+
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> {
+                        currentTag = parser.name ?: ""
+                        if (currentTag == "entry") {
+                            insideEntry = true
+                            videoId = ""
+                            title = ""
+                            author = ""
+                        }
+                    }
+                    XmlPullParser.TEXT -> if (insideEntry) {
+                        val txt = parser.text ?: ""
+                        when (currentTag) {
+                            "yt:videoId" -> videoId += txt
+                            "title" -> title += txt
+                            "name" -> author += txt
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (parser.name == "entry" && insideEntry) {
+                            val cleanId = videoId.trim()
+                            val cleanTitle = title.trim()
+                            if (cleanId.isNotBlank() && TrackUtils.isValidRssTitle(cleanTitle)) {
+                                list.add(
+                                    TrackSuggestion(
+                                        videoId = cleanId,
+                                        title = cleanTitle,
+                                        artist = author.trim().ifBlank { style },
+                                        style = style
+                                    )
+                                )
+                            }
+                            insideEntry = false
+                        }
+                        currentTag = ""
+                    }
+                }
+                eventType = parser.next()
+            }
+        } catch (_: Exception) { }
+        return list
+    }
+
+    private fun serializeTracksToJson(tracks: List<TrackSuggestion>): String {
+        val arr = JSONArray()
+        tracks.forEach { t ->
+            arr.put(
+                JSONObject().apply {
+                    put("videoId", t.videoId)
+                    put("title", t.title)
+                    put("artist", t.artist)
+                    put("style", t.style)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun parseTracksFromJson(raw: String?): List<TrackSuggestion> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val vId = obj.optString("videoId")
+                    val title = obj.optString("title")
+                    if (vId.isNotBlank() && title.isNotBlank()) {
+                        add(
+                            TrackSuggestion(
+                                videoId = vId,
+                                title = title,
+                                artist = obj.optString("artist"),
+                                style = obj.optString("style", TrackConstants.DEFAULT_STYLE)
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun loadPoolFromDisk(context: Context, style: String): List<TrackSuggestion> {
+        return try {
+            val file = stylePoolCacheFile(context, style)
+            if (file.exists()) parseTracksFromJson(file.readText()) else emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun loadSavedStyleSlots(context: Context, style: String): List<TrackSuggestion> {
+        return try {
+            val file = styleLastSlotsFile(context, style)
+            if (file.exists()) parseTracksFromJson(file.readText()) else emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveBitmapAtomically(target: File, bmp: Bitmap): Boolean {
+        var tempFile: File? = null
+        return try {
+            val parent = target.parentFile ?: return false
+            tempFile = File.createTempFile("ytm_img_", ".tmp", parent)
+            FileOutputStream(tempFile).use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            }
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                if (tempFile != null && tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun writeTextSafely(target: File, content: String) {
+        var tempFile: File? = null
+        try {
+            val parent = target.parentFile ?: return
+            tempFile = File.createTempFile("ytm_txt_", ".tmp", parent)
+            tempFile.writeText(content)
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+            }
+        } catch (_: Exception) {
+            // Best effort
+        } finally {
+            try {
+                if (tempFile != null && tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun touchFile(file: File) {
+        try {
+            file.setLastModified(System.currentTimeMillis())
+        } catch (_: Exception) { }
+    }
+
+    private fun pruneArtCache(context: Context) {
+        try {
+            val files = context.cacheDir.listFiles { f ->
+                f.name.startsWith("art_") && f.name.endsWith(".jpg")
+            } ?: return
+            if (files.size > MAX_CACHE_FILES) {
+                files.sortedBy { it.lastModified() }
+                    .take(files.size - MAX_CACHE_FILES)
+                    .forEach { it.delete() }
+            }
+        } catch (_: Exception) { }
+    }
+}
+
