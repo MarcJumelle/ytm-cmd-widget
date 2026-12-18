@@ -1,0 +1,460 @@
+package com.ytm.cmdwidget
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.Normalizer
+import java.util.Locale
+
+data class StyleConfig(
+    val id: String,
+    val apiQuery: String,
+    val chipLabel: String,
+    val badgeLabel: String,
+    val enabled: Boolean = true,
+    val order: Int = 0
+)
+
+data class StylePreset(
+    val apiQuery: String,
+    val chipLabel: String,
+    val badgeLabel: String
+)
+
+data class SeedTrack(
+    val key: String,
+    val title: String,
+    val artist: String,
+    val deezerArtistId: Long = 0L,
+    val coverUrl: String? = null,
+    val styleId: String? = null,
+    val addedAt: Long = System.currentTimeMillis()
+)
+
+data class DeezerTrackHit(
+    val title: String,
+    val artist: String,
+    val deezerArtistId: Long,
+    val coverUrl: String?
+)
+
+data class WidgetConfig(
+    val styles: List<StyleConfig> = WidgetConfigStore.DEFAULT_STYLES,
+    val seeds: List<SeedTrack> = emptyList(),
+    val preserveDotAccents: Boolean = true,
+    val dynamicAppTint: Boolean = true
+) {
+    fun enabledStyles(): List<StyleConfig> =
+        styles.filter { it.enabled }
+            .sortedBy { it.order }
+            .take(WidgetConfigStore.MAX_ACTIVE_STYLES)
+            .ifEmpty { listOf(styles.firstOrNull() ?: WidgetConfigStore.DEFAULT_STYLES.first()) }
+
+    fun findStyle(id: String?): StyleConfig? =
+        if (id.isNullOrBlank()) null else styles.firstOrNull { it.id == id }
+}
+
+object WidgetConfigStore {
+
+    const val MAX_ACTIVE_STYLES = 5
+    const val MIN_ACTIVE_STYLES = 1
+    const val MAX_CHIP_LABEL_LEN = 7
+    const val MAX_BADGE_LABEL_LEN = 24
+    const val MAX_SEEDS = 80
+
+    private const val CONFIG_FILE = "widget_config.json"
+    private const val MAX_HTTP_BYTES = 512 * 1024
+    private const val MAX_IMG_BYTES = 1024 * 1024
+
+    val DEFAULT_STYLES: List<StyleConfig> = listOf(
+        StyleConfig("metal", "metal", "METAL", "METAL", true, 0),
+        StyleConfig("rock", "classic rock", "ROCK", "ROCK CLASSIQUE", true, 1),
+        StyleConfig("jazz", "jazz", "JAZZ", "JAZZ", true, 2),
+        StyleConfig("electro", "electronic", "ELECTRO", "ELECTRO", true, 3),
+        StyleConfig("fr", "french pop", "FR", "VARIÉTÉ FRANÇAISE", true, 4)
+    )
+
+    val STYLE_PRESETS: List<StylePreset> = listOf(
+        StylePreset("metal", "METAL", "METAL"),
+        StylePreset("classic rock", "ROCK", "ROCK CLASSIQUE"),
+        StylePreset("rock", "ROCK", "ROCK"),
+        StylePreset("indie rock", "INDIE", "INDIE ROCK"),
+        StylePreset("punk rock", "PUNK", "PUNK"),
+        StylePreset("jazz", "JAZZ", "JAZZ"),
+        StylePreset("electronic", "ELECTRO", "ELECTRO"),
+        StylePreset("house", "HOUSE", "HOUSE"),
+        StylePreset("techno", "TECHNO", "TECHNO"),
+        StylePreset("synthwave", "SYNTH", "SYNTHWAVE"),
+        StylePreset("french pop", "FR", "VARIÉTÉ FRANÇAISE"),
+        StylePreset("french rap", "RAP FR", "RAP FRANÇAIS"),
+        StylePreset("hip hop", "HIPHOP", "HIP-HOP"),
+        StylePreset("soul funk", "FUNK", "SOUL & FUNK"),
+        StylePreset("blues", "BLUES", "BLUES"),
+        StylePreset("reggae", "REGGAE", "REGGAE"),
+        StylePreset("pop", "POP", "POP"),
+        StylePreset("lo-fi", "LO-FI", "LO-FI CHILL"),
+        StylePreset("classical", "CLASS.", "CLASSIQUE")
+    )
+
+    private val lock = Any()
+
+    @Volatile
+    private var loaded = false
+    private val stateFlow = MutableStateFlow(WidgetConfig())
+
+    fun observe(context: Context): StateFlow<WidgetConfig> {
+        ensureLoaded(context.applicationContext)
+        return stateFlow.asStateFlow()
+    }
+
+    fun get(context: Context): WidgetConfig {
+        ensureLoaded(context.applicationContext)
+        return stateFlow.value
+    }
+
+    fun getEnabledStyles(context: Context): List<StyleConfig> =
+        get(context).enabledStyles()
+
+    fun resolveChipLabel(context: Context, styleId: String, fallback: String): String =
+        get(context).findStyle(styleId)?.chipLabel ?: fallback
+
+    fun resolveBadgeLabel(context: Context, styleId: String, fallback: String): String =
+        get(context).findStyle(styleId)?.badgeLabel ?: fallback
+
+    fun sanitizeChipLabel(raw: String): String =
+        raw.trim()
+            .replace(Regex("\\s+"), " ")
+            .uppercase(Locale.FRENCH)
+            .take(MAX_CHIP_LABEL_LEN)
+
+    fun sanitizeBadgeLabel(raw: String): String =
+        raw.trim()
+            .replace(Regex("\\s+"), " ")
+            .uppercase(Locale.FRENCH)
+            .take(MAX_BADGE_LABEL_LEN)
+
+    fun buildSafeStyleId(rawSeed: String, existingIds: Set<String>): String {
+        val base = Normalizer.normalize(rawSeed.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .take(20)
+            .ifBlank { "style" }
+        if (base !in existingIds) return base
+        var idx = 2
+        while ("${base}_$idx" in existingIds) idx++
+        return "${base}_$idx"
+    }
+
+    fun buildSeedKey(title: String, artist: String): String {
+        fun clean(s: String): String =
+            Normalizer.normalize(s.lowercase(Locale.ROOT).trim(), Normalizer.Form.NFD)
+                .replace(Regex("\\p{Mn}+"), "")
+                .replace(Regex("[^a-z0-9]+"), " ")
+                .trim()
+        return "${clean(artist)}::${clean(title)}"
+    }
+
+    fun normalizeStyles(styles: List<StyleConfig>): List<StyleConfig> {
+        if (styles.isEmpty()) return DEFAULT_STYLES
+        val seenIds = mutableSetOf<String>()
+        var enabledCount = 0
+        val cleaned = styles.sortedBy { it.order }.mapIndexed { idx, s ->
+            val safeId = if (s.id.isBlank() || s.id in seenIds) {
+                buildSafeStyleId(s.chipLabel.ifBlank { s.apiQuery }, seenIds)
+            } else {
+                s.id
+            }
+            seenIds.add(safeId)
+            val safeQuery = s.apiQuery.trim().ifBlank { "pop" }
+            val safeChip = sanitizeChipLabel(s.chipLabel.ifBlank { safeQuery }).ifBlank { "STYLE" }
+            val safeBadge = sanitizeBadgeLabel(s.badgeLabel.ifBlank { safeQuery }).ifBlank { safeChip }
+            val allowEnabled = if (s.enabled && enabledCount < MAX_ACTIVE_STYLES) {
+                enabledCount++
+                true
+            } else {
+                false
+            }
+            StyleConfig(
+                id = safeId,
+                apiQuery = safeQuery,
+                chipLabel = safeChip,
+                badgeLabel = safeBadge,
+                enabled = allowEnabled,
+                order = idx
+            )
+        }
+        return if (cleaned.none { it.enabled }) {
+            cleaned.mapIndexed { idx, s -> if (idx == 0) s.copy(enabled = true) else s }
+        } else {
+            cleaned
+        }
+    }
+
+    fun save(context: Context, config: WidgetConfig): WidgetConfig {
+        val appCtx = context.applicationContext
+        val normalized = config.copy(
+            styles = normalizeStyles(config.styles),
+            seeds = config.seeds
+                .filter { it.key.isNotBlank() && it.title.isNotBlank() }
+                .distinctBy { it.key }
+                .take(MAX_SEEDS)
+        )
+        synchronized(lock) {
+            writeConfigLocked(appCtx, normalized)
+            loaded = true
+            stateFlow.value = normalized
+        }
+        return normalized
+    }
+
+    fun resetToDefaults(context: Context): WidgetConfig =
+        save(context, WidgetConfig())
+
+    fun exportToJsonString(context: Context): String =
+        serializeConfig(get(context)).toString(2)
+
+    fun importFromJsonString(context: Context, rawJson: String): Result<WidgetConfig> =
+        runCatching {
+            val parsed = parseConfig(JSONObject(rawJson))
+            save(context, parsed)
+        }
+
+    suspend fun searchDeezerTracks(query: String, limit: Int = 10): List<DeezerTrackHit> =
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isBlank()) return@withContext emptyList()
+            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val json = httpGetString("https://api.deezer.com/search?q=$encoded&limit=$limit")
+                ?: return@withContext emptyList()
+            try {
+                val arr = JSONObject(json).optJSONArray("data") ?: return@withContext emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val title = obj.optString("title").trim()
+                        val artistObj = obj.optJSONObject("artist")
+                        val artist = artistObj?.optString("name")?.trim().orEmpty()
+                        val artistId = artistObj?.optLong("id", 0L) ?: 0L
+                        val albumObj = obj.optJSONObject("album")
+                        val coverUrl = albumObj?.optString("cover_medium")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: albumObj?.optString("cover_small")?.takeIf { it.isNotBlank() }
+                        if (title.isNotBlank() && artist.isNotBlank()) {
+                            add(DeezerTrackHit(title, artist, artistId, coverUrl))
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+    suspend fun downloadCoverBitmap(urlString: String): Bitmap? =
+        withContext(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "YtmCmdWidget/1.0")
+                }
+                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                    val bytes = conn.inputStream.use { readBytesWithLimit(it, MAX_IMG_BYTES) }
+                        ?: return@withContext null
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+    private fun ensureLoaded(context: Context) {
+        if (loaded) return
+        synchronized(lock) {
+            if (loaded) return
+            val file = configFile(context)
+            val parsed = if (file.exists()) {
+                try {
+                    parseConfig(JSONObject(file.readText()))
+                } catch (_: Exception) {
+                    WidgetConfig()
+                }
+            } else {
+                WidgetConfig()
+            }
+            stateFlow.value = parsed.copy(styles = normalizeStyles(parsed.styles))
+            loaded = true
+        }
+    }
+
+    private fun configFile(context: Context): File = File(context.filesDir, CONFIG_FILE)
+
+    private fun writeConfigLocked(context: Context, config: WidgetConfig) {
+        var tempFile: File? = null
+        try {
+            val target = configFile(context)
+            tempFile = File.createTempFile("ytm_cfg_", ".tmp", context.filesDir)
+            tempFile.writeText(serializeConfig(config).toString())
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                if (tempFile != null && tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun serializeConfig(config: WidgetConfig): JSONObject = JSONObject().apply {
+        put("preserveDotAccents", config.preserveDotAccents)
+        put("dynamicAppTint", config.dynamicAppTint)
+        put("styles", JSONArray().apply {
+            config.styles.forEach { s ->
+                put(
+                    JSONObject().apply {
+                        put("id", s.id)
+                        put("apiQuery", s.apiQuery)
+                        put("chipLabel", s.chipLabel)
+                        put("badgeLabel", s.badgeLabel)
+                        put("enabled", s.enabled)
+                        put("order", s.order)
+                    }
+                )
+            }
+        })
+        put("seeds", JSONArray().apply {
+            config.seeds.forEach { seed ->
+                put(
+                    JSONObject().apply {
+                        put("key", seed.key)
+                        put("title", seed.title)
+                        put("artist", seed.artist)
+                        put("deezerArtistId", seed.deezerArtistId)
+                        put("coverUrl", seed.coverUrl ?: JSONObject.NULL)
+                        put("styleId", seed.styleId ?: JSONObject.NULL)
+                        put("addedAt", seed.addedAt)
+                    }
+                )
+            }
+        })
+    }
+
+    private fun parseConfig(obj: JSONObject): WidgetConfig {
+        val stylesArr = obj.optJSONArray("styles")
+        val styles = if (stylesArr != null && stylesArr.length() > 0) {
+            buildList {
+                for (i in 0 until stylesArr.length()) {
+                    val s = stylesArr.optJSONObject(i) ?: continue
+                    val id = s.optString("id")
+                    val apiQuery = s.optString("apiQuery")
+                    val chip = s.optString("chipLabel")
+                    val badge = s.optString("badgeLabel")
+                    if (apiQuery.isBlank() && chip.isBlank()) continue
+                    add(
+                        StyleConfig(
+                            id = id,
+                            apiQuery = apiQuery.ifBlank { chip.lowercase(Locale.ROOT) },
+                            chipLabel = chip.ifBlank { apiQuery },
+                            badgeLabel = badge.ifBlank { chip.ifBlank { apiQuery } },
+                            enabled = s.optBoolean("enabled", true),
+                            order = s.optInt("order", i)
+                        )
+                    )
+                }
+            }
+        } else {
+            DEFAULT_STYLES
+        }
+
+        val seedsArr = obj.optJSONArray("seeds")
+        val seeds = if (seedsArr != null) {
+            buildList {
+                for (i in 0 until seedsArr.length()) {
+                    val sd = seedsArr.optJSONObject(i) ?: continue
+                    val key = sd.optString("key")
+                    val title = sd.optString("title")
+                    val artist = sd.optString("artist")
+                    if (key.isBlank() || title.isBlank()) continue
+                    val rawCover = if (sd.isNull("coverUrl")) null else sd.optString("coverUrl").takeIf { it.isNotBlank() }
+                    val rawStyleId = if (sd.isNull("styleId")) null else sd.optString("styleId").takeIf { it.isNotBlank() }
+                    add(
+                        SeedTrack(
+                            key = key,
+                            title = title,
+                            artist = artist,
+                            deezerArtistId = sd.optLong("deezerArtistId", 0L),
+                            coverUrl = rawCover,
+                            styleId = rawStyleId,
+                            addedAt = sd.optLong("addedAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+
+        return WidgetConfig(
+            styles = normalizeStyles(styles),
+            seeds = seeds,
+            preserveDotAccents = obj.optBoolean("preserveDotAccents", true),
+            dynamicAppTint = obj.optBoolean("dynamicAppTint", true)
+        )
+    }
+
+    private fun httpGetString(urlString: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "YtmCmdWidget/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.use { readBytesWithLimit(it, MAX_HTTP_BYTES)?.toString(Charsets.UTF_8) }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun readBytesWithLimit(input: InputStream, maxBytes: Int): ByteArray? {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+}
