@@ -13,7 +13,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
@@ -69,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.glance.appwidget.updateAll
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -87,24 +90,21 @@ class MainActivity : ComponentActivity() {
 
 private enum class ConfigTab(val label: String) {
     GENRES("GENRES"),
-    SEEDS("GRAINES"),
+    SEEDS("INSPIRATIONS"),
     SYSTEM("SYST.")
 }
 
 private data class CmdPalette(
-    val rootBg: Color,
-    val cardSurface: Color,
-    val border: Color,
-    val pill: Color,
+    val rootBg: Color = Color(0xFF0A0A0A),
+    val cardSurface: Color = Color(0xFF141414),
+    val border: Color = Color(0xFF2E2E2E),
+    val pill: Color = Color(0xFF202020),
     val cmdGreen: Color = Color(0xFF38B05A),
     val cmdGreenText: Color = Color(0xFF46C96B),
     val textPrimary: Color = Color(0xFFF5F5F5),
     val textMuted: Color = Color(0xFFB4B4B4),
     val danger: Color = Color(0xFFE06C75)
 )
-
-private fun darken(color: Color, factor: Float): Color =
-    Color(color.red * factor, color.green * factor, color.blue * factor, 1f)
 
 private fun isNotificationListenerEnabled(context: Context): Boolean {
     val flat = Settings.Secure.getString(
@@ -140,25 +140,20 @@ private fun parseBatchLines(raw: String): List<Pair<String, String>> {
 private fun CmdConfigApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val palette = remember { CmdPalette() }
 
     val savedConfig by WidgetConfigStore.observe(context).collectAsState()
     var activeTab by remember { mutableStateOf(ConfigTab.GENRES) }
+    var configVersion by remember { mutableIntStateOf(0) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isSyncing by remember { mutableStateOf(false) }
     var listenerEnabled by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
-
-    var ambientInt by remember { mutableStateOf(0xFF141414.toInt()) }
-    var borderInt by remember { mutableStateOf(0xFF2B2B2B.toInt()) }
-    var pillInt by remember { mutableStateOf(0xFF1F1F1F.toInt()) }
     var nowTitle by remember { mutableStateOf("") }
     var nowArtist by remember { mutableStateOf("") }
 
     fun reloadNowPlaying() {
         scope.launch {
             val uiState = withContext(Dispatchers.IO) { MusicRepository.loadWidgetUiState(context) }
-            ambientInt = uiState.playback.ambientColor
-            borderInt = uiState.playback.borderColor
-            pillInt = uiState.playback.pillColor
             nowTitle = uiState.playback.title
             nowArtist = uiState.playback.artist
             listenerEnabled = isNotificationListenerEnabled(context)
@@ -166,23 +161,6 @@ private fun CmdConfigApp() {
     }
 
     LaunchedEffect(Unit) { reloadNowPlaying() }
-
-    val palette = if (savedConfig.dynamicAppTint) {
-        val surface = Color(ambientInt)
-        CmdPalette(
-            rootBg = darken(surface, 0.42f),
-            cardSurface = surface,
-            border = Color(borderInt),
-            pill = Color(pillInt)
-        )
-    } else {
-        CmdPalette(
-            rootBg = Color(0xFF0A0A0A),
-            cardSurface = Color(0xFF141414),
-            border = Color(0xFF2E2E2E),
-            pill = Color(0xFF202020)
-        )
-    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -222,10 +200,11 @@ private fun CmdConfigApp() {
                         )
                     }
                 }
-                statusMessage = if (result.isSuccess) {
-                    "Config importée et synchronisée."
+                if (result.isSuccess) {
+                    configVersion++
+                    statusMessage = "Config importée et synchronisée."
                 } else {
-                    "JSON invalide : import annulé."
+                    statusMessage = "JSON invalide : import annulé."
                 }
             }
         }
@@ -307,7 +286,7 @@ private fun CmdConfigApp() {
 
                 Spacer(modifier = Modifier.height(3.dp))
                 CmdText(
-                    text = "Genres, graines de reco & rendu dot-matrix",
+                    text = "Genres, inspirations & rendu dot-matrix",
                     color = palette.textMuted,
                     fontSize = 10.sp
                 )
@@ -368,9 +347,11 @@ private fun CmdConfigApp() {
             when (activeTab) {
                 ConfigTab.GENRES -> GenresTabContent(
                     savedConfig = savedConfig,
+                    configVersion = configVersion,
                     palette = palette,
                     onSaveStyles = { updatedStyles, changedQueryStyleIds, msg ->
                         scope.launch {
+                            // Ne détache que les inspirations d'un style supprimé ; les styles désactivés gardent les leurs
                             val newSeeds = savedConfig.seeds.map { seed ->
                                 if (seed.styleId != null && updatedStyles.none { it.id == seed.styleId }) {
                                     seed.copy(styleId = null)
@@ -396,8 +377,10 @@ private fun CmdConfigApp() {
                                 }
                                 next
                             }
-                            val count = saved.enabledStyles().size
-                            statusMessage = "$msg ($count actif${if (count > 1) "s" else ""})"
+                            if (msg != null) {
+                                val count = saved.enabledStyles().size
+                                statusMessage = "$msg ($count actif${if (count > 1) "s" else ""})"
+                            }
                         }
                     },
                     onError = { statusMessage = it }
@@ -423,12 +406,6 @@ private fun CmdConfigApp() {
                             }
                             statusMessage = msg
                         }
-                    },
-                    onPrimeNow = {
-                        triggerGlobalSync(
-                            forceNetwork = true,
-                            message = "Moteur amorcé avec ${savedConfig.seeds.size} graine(s)."
-                        )
                     },
                     onError = { statusMessage = it }
                 )
@@ -456,13 +433,6 @@ private fun CmdConfigApp() {
                             }
                         }
                     },
-                    onToggleDynamicTint = { enabled ->
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                WidgetConfigStore.save(context, savedConfig.copy(dynamicAppTint = enabled))
-                            }
-                        }
-                    },
                     onExportJson = { exportLauncher.launch("ytm_cmd_config.json") },
                     onImportJson = {
                         importLauncher.launch(
@@ -482,6 +452,7 @@ private fun CmdConfigApp() {
                                     forceNetwork = true
                                 )
                             }
+                            configVersion++
                             statusMessage = "Configuration réinitialisée par défaut."
                         }
                     }
@@ -496,15 +467,55 @@ private fun CmdConfigApp() {
 @Composable
 private fun GenresTabContent(
     savedConfig: WidgetConfig,
+    configVersion: Int,
     palette: CmdPalette,
-    onSaveStyles: (List<StyleConfig>, List<String>, String) -> Unit,
+    onSaveStyles: (List<StyleConfig>, List<String>, String?) -> Unit,
     onError: (String) -> Unit
 ) {
-    var draftStyles by remember(savedConfig.styles) { mutableStateOf(savedConfig.styles) }
+    var draftStyles by remember(configVersion) { mutableStateOf(savedConfig.styles) }
     var expandedId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
     var previewSelectedId by remember { mutableStateOf(savedConfig.enabledStyles().first().id) }
+
+    var deezerGenres by remember { mutableStateOf<List<DeezerGenreTag>>(emptyList()) }
+    var loadingGenres by remember { mutableStateOf(false) }
+    var focusedQueryStyleId by remember { mutableStateOf<String?>(null) }
+    var dismissedAutocompleteFor by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    var pendingTextSaveTick by remember { mutableIntStateOf(0) }
+    var pendingTextStyleId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        loadingGenres = true
+        deezerGenres = WidgetConfigStore.fetchDeezerGenres()
+        loadingGenres = false
+    }
+
+    // Sauvegarde auto après une pause de saisie pour éviter les appels réseau à chaque lettre
+    LaunchedEffect(pendingTextSaveTick) {
+        if (pendingTextSaveTick == 0 || pendingTextStyleId == null) return@LaunchedEffect
+        delay(600L)
+        val oldById = savedConfig.styles.associateBy { it.id }
+        val normalized = WidgetConfigStore.normalizeStyles(draftStyles)
+        val changedQueries = normalized.filter { st ->
+            val prev = oldById[st.id]
+            st.apiQuery.trim().length >= 3 &&
+                (prev == null || !prev.apiQuery.equals(st.apiQuery, ignoreCase = true))
+        }.map { it.id }
+        onSaveStyles(normalized, changedQueries, null)
+        pendingTextStyleId = null
+    }
+
+    fun persistNow(
+        nextStyles: List<StyleConfig>,
+        changedQueries: List<String> = emptyList(),
+        message: String? = null
+    ) {
+        pendingTextStyleId = null
+        draftStyles = nextStyles
+        onSaveStyles(WidgetConfigStore.normalizeStyles(nextStyles), changedQueries, message)
+    }
 
     val enabledPreview = draftStyles
         .filter { it.enabled }
@@ -570,7 +581,7 @@ private fun GenresTabContent(
                     val existingIds = draftStyles.map { it.id }.toSet()
                     val newId = WidgetConfigStore.buildSafeStyleId("genre", existingIds)
                     val canEnable = enabledPreview.size < WidgetConfigStore.MAX_ACTIVE_STYLES
-                    draftStyles = draftStyles + StyleConfig(
+                    val next = draftStyles + StyleConfig(
                         id = newId,
                         apiQuery = "pop",
                         chipLabel = "NEW",
@@ -579,7 +590,14 @@ private fun GenresTabContent(
                         order = draftStyles.size
                     )
                     expandedId = newId
-                    if (!canEnable) onError("5 genres actifs max : désactivez-en un pour activer le nouveau.")
+                    persistNow(
+                        nextStyles = next,
+                        changedQueries = if (canEnable) listOf(newId) else emptyList(),
+                        message = if (canEnable) "Genre ajouté et initialisé" else null
+                    )
+                    if (!canEnable) {
+                        onError("5 genres actifs max : désactivez-en un pour activer le nouveau.")
+                    }
                 }
             )
         }
@@ -587,6 +605,8 @@ private fun GenresTabContent(
 
     draftStyles.sortedBy { it.order }.forEachIndexed { idx, style ->
         val isExpanded = expandedId == style.id
+        val styleSeedCount = WidgetConfigStore.seedCountForStyle(savedConfig, style.id)
+
         CmdCard(palette = palette) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 CmdPillButton(
@@ -602,8 +622,15 @@ private fun GenresTabContent(
                                 onError("Gardez au moins 1 genre actif.")
                             !style.enabled && enabledPreview.size >= WidgetConfigStore.MAX_ACTIVE_STYLES ->
                                 onError("Maximum 5 genres actifs sur le widget.")
-                            else -> draftStyles = draftStyles.map {
-                                if (it.id == style.id) it.copy(enabled = !style.enabled) else it
+                            else -> {
+                                val next = draftStyles.map {
+                                    if (it.id == style.id) it.copy(enabled = !style.enabled) else it
+                                }
+                                persistNow(
+                                    nextStyles = next,
+                                    changedQueries = if (!style.enabled) listOf(style.id) else emptyList(),
+                                    message = if (!style.enabled) "${style.chipLabel} activé" else "${style.chipLabel} désactivé (inspirations conservées)"
+                                )
                             }
                         }
                     }
@@ -621,7 +648,7 @@ private fun GenresTabContent(
                         fontWeight = FontWeight.Bold
                     )
                     CmdText(
-                        text = "Deezer: ${style.apiQuery}",
+                        text = "Deezer: ${style.apiQuery} · $styleSeedCount/${WidgetConfigStore.MAX_SEEDS_PER_STYLE} insp.",
                         color = palette.textMuted,
                         fontSize = 9.sp
                     )
@@ -639,7 +666,7 @@ private fun GenresTabContent(
                             val tmp = sorted[idx - 1]
                             sorted[idx - 1] = sorted[idx]
                             sorted[idx] = tmp
-                            draftStyles = sorted.mapIndexed { i, s -> s.copy(order = i) }
+                            persistNow(sorted.mapIndexed { i, s -> s.copy(order = i) })
                         }
                     }
                 )
@@ -657,7 +684,7 @@ private fun GenresTabContent(
                             val tmp = sorted[idx + 1]
                             sorted[idx + 1] = sorted[idx]
                             sorted[idx] = tmp
-                            draftStyles = sorted.mapIndexed { i, s -> s.copy(order = i) }
+                            persistNow(sorted.mapIndexed { i, s -> s.copy(order = i) })
                         }
                     }
                 )
@@ -693,6 +720,8 @@ private fun GenresTabContent(
                         draftStyles = draftStyles.map {
                             if (it.id == style.id) it.copy(chipLabel = nextChip) else it
                         }
+                        pendingTextStyleId = style.id
+                        pendingTextSaveTick++
                     }
                 )
 
@@ -708,22 +737,111 @@ private fun GenresTabContent(
                         draftStyles = draftStyles.map {
                             if (it.id == style.id) it.copy(badgeLabel = nextBadge) else it
                         }
+                        pendingTextStyleId = style.id
+                        pendingTextSaveTick++
                     }
                 )
 
                 Spacer(modifier = Modifier.height(7.dp))
-                CmdText(text = "GENRE MOTEUR (DEEZER / RSS)", color = palette.textMuted, fontSize = 9.sp)
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    CmdText(
+                        text = "TAG / GENRE DEEZER (AUTO-COMPLÉTION)",
+                        color = palette.textMuted,
+                        fontSize = 9.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (loadingGenres) {
+                        CmdText(text = "CHARGEMENT...", color = palette.cmdGreenText, fontSize = 8.sp)
+                    }
+                }
                 Spacer(modifier = Modifier.height(3.dp))
                 CmdTextInput(
                     value = style.apiQuery,
-                    placeholder = "EX: french pop, synthwave...",
+                    placeholder = "Tapez un genre (ex: jazz, electro, chanson...)",
                     palette = palette,
+                    imeAction = ImeAction.Done,
+                    onFocusChanged = { focused ->
+                        focusedQueryStyleId = if (focused) style.id else if (focusedQueryStyleId == style.id) null else focusedQueryStyleId
+                    },
+                    onImeAction = {
+                        dismissedAutocompleteFor = style.id to style.apiQuery
+                        persistNow(
+                            nextStyles = draftStyles,
+                            changedQueries = listOf(style.id),
+                            message = "Recommandations initialisées : ${style.apiQuery}"
+                        )
+                    },
                     onValueChange = { raw ->
+                        dismissedAutocompleteFor = null
                         draftStyles = draftStyles.map {
                             if (it.id == style.id) it.copy(apiQuery = raw) else it
                         }
+                        pendingTextStyleId = style.id
+                        pendingTextSaveTick++
                     }
                 )
+
+                val showDropdown = focusedQueryStyleId == style.id &&
+                    dismissedAutocompleteFor != (style.id to style.apiQuery)
+                if (showDropdown) {
+                    val suggestions = remember(style.apiQuery, deezerGenres) {
+                        WidgetConfigStore.suggestStyleTags(style.apiQuery, deezerGenres, limit = 8)
+                    }
+                    if (suggestions.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.pill)
+                                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                                .padding(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            suggestions.forEach { preset ->
+                                val active = style.apiQuery.equals(preset.apiQuery, ignoreCase = true)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (active) palette.cmdGreen.copy(alpha = 0.22f) else palette.cardSurface)
+                                        .clickable {
+                                            val next = draftStyles.map {
+                                                if (it.id == style.id) {
+                                                    it.copy(
+                                                        apiQuery = preset.apiQuery,
+                                                        chipLabel = preset.chipLabel,
+                                                        badgeLabel = preset.badgeLabel
+                                                    )
+                                                } else it
+                                            }
+                                            dismissedAutocompleteFor = style.id to preset.apiQuery
+                                            persistNow(
+                                                nextStyles = next,
+                                                changedQueries = listOf(style.id),
+                                                message = "Tag Deezer : ${preset.apiQuery}"
+                                            )
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CmdText(
+                                        text = preset.apiQuery,
+                                        color = if (active) palette.cmdGreenText else palette.textPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    CmdText(
+                                        text = preset.badgeLabel,
+                                        color = palette.textMuted,
+                                        fontSize = 9.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(6.dp))
                 CmdText(text = "PRESETS RAPIDES", color = palette.textMuted, fontSize = 9.sp)
@@ -744,7 +862,7 @@ private fun GenresTabContent(
                             horizontalPadding = 9.dp,
                             fontSize = 9.sp,
                             onClick = {
-                                draftStyles = draftStyles.map {
+                                val next = draftStyles.map {
                                     if (it.id == style.id) {
                                         it.copy(
                                             apiQuery = preset.apiQuery,
@@ -753,6 +871,12 @@ private fun GenresTabContent(
                                         )
                                     } else it
                                 }
+                                dismissedAutocompleteFor = style.id to preset.apiQuery
+                                persistNow(
+                                    nextStyles = next,
+                                    changedQueries = listOf(style.id),
+                                    message = "Tag Deezer : ${preset.apiQuery}"
+                                )
                             }
                         )
                     }
@@ -771,8 +895,8 @@ private fun GenresTabContent(
                             } else {
                                 val next = draftStyles.filterNot { it.id == style.id }
                                     .mapIndexed { i, s -> s.copy(order = i) }
-                                draftStyles = WidgetConfigStore.normalizeStyles(next)
                                 expandedId = null
+                                persistNow(nextStyles = next, message = "Genre supprimé")
                             }
                             pendingDeleteId = null
                         }
@@ -820,47 +944,24 @@ private fun GenresTabContent(
                 palette = palette,
                 onCancel = { confirmReset = false },
                 onConfirm = {
-                    draftStyles = WidgetConfigStore.DEFAULT_STYLES
                     confirmReset = false
-                    onSaveStyles(
-                        WidgetConfigStore.DEFAULT_STYLES,
-                        WidgetConfigStore.DEFAULT_STYLES.map { it.id },
-                        "Genres réinitialisés"
+                    persistNow(
+                        nextStyles = WidgetConfigStore.DEFAULT_STYLES,
+                        changedQueries = WidgetConfigStore.DEFAULT_STYLES.map { it.id },
+                        message = "Genres réinitialisés"
                     )
                 }
             )
         } else {
-            Row(
+            CmdPillButton(
+                text = "RÉINITIALISER LES GENRES PAR DÉFAUT",
+                bg = palette.pill,
+                fg = palette.textMuted,
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                CmdPillButton(
-                    text = "RESET",
-                    bg = palette.pill,
-                    fg = palette.textMuted,
-                    width = 76.dp,
-                    height = 36.dp,
-                    fontSize = 10.sp,
-                    onClick = { confirmReset = true }
-                )
-                CmdPillButton(
-                    text = "ENREGISTRER & APPLIQUER",
-                    bg = palette.cmdGreen,
-                    fg = Color.Black,
-                    modifier = Modifier.weight(1f),
-                    height = 36.dp,
-                    fontSize = 10.sp,
-                    onClick = {
-                        val oldById = savedConfig.styles.associateBy { it.id }
-                        val normalized = WidgetConfigStore.normalizeStyles(draftStyles)
-                        val changedQueries = normalized.filter { st ->
-                            val prev = oldById[st.id]
-                            prev == null || !prev.apiQuery.equals(st.apiQuery, ignoreCase = true)
-                        }.map { it.id }
-                        onSaveStyles(normalized, changedQueries, "Genres enregistrés")
-                    }
-                )
-            }
+                height = 34.dp,
+                fontSize = 9.sp,
+                onClick = { confirmReset = true }
+            )
         }
     }
 }
@@ -872,7 +973,6 @@ private fun SeedsTabContent(
     nowTitle: String,
     nowArtist: String,
     onUpdateSeeds: (List<SeedTrack>, String?, String) -> Unit,
-    onPrimeNow: () -> Unit,
     onError: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -888,6 +988,9 @@ private fun SeedsTabContent(
     var batchText by remember { mutableStateOf("") }
     var batchProgress by remember { mutableStateOf<String?>(null) }
     var pendingRemoveKey by remember { mutableStateOf<String?>(null) }
+
+    val targetLabel = targetStyleId?.let { id -> savedConfig.findStyle(id)?.chipLabel ?: "AUTO" } ?: "AUTO"
+    val targetCount = WidgetConfigStore.seedCountForStyle(savedConfig, targetStyleId)
 
     LaunchedEffect(searchResults) {
         searchResults.forEach { hit ->
@@ -913,7 +1016,11 @@ private fun SeedsTabContent(
     }
 
     CmdCard(palette = palette) {
-        CmdText(text = "GENRE CIBLE POUR LES AJOUTS", color = palette.textMuted, fontSize = 9.sp)
+        CmdText(
+            text = "GENRE CIBLE ($targetCount / ${WidgetConfigStore.MAX_SEEDS_PER_STYLE})",
+            color = palette.textMuted,
+            fontSize = 9.sp
+        )
         Spacer(modifier = Modifier.height(5.dp))
         Row(
             modifier = Modifier
@@ -985,13 +1092,15 @@ private fun SeedsTabContent(
                 onClick = {
                     if (nowTitle.isBlank() || nowTitle == "YTM CMD" || nowArtist.isBlank()) {
                         onError("Aucune piste en cours détectée.")
+                    } else if (!WidgetConfigStore.canAddSeedForStyle(savedConfig, targetStyleId)) {
+                        onError("Limite de ${WidgetConfigStore.MAX_SEEDS_PER_STYLE} inspirations atteinte pour $targetLabel.")
                     } else {
                         scope.launch {
                             val match = WidgetConfigStore.searchDeezerTracks("$nowArtist $nowTitle", limit = 1)
                                 .firstOrNull()
                             val key = WidgetConfigStore.buildSeedKey(nowTitle, nowArtist)
                             if (savedConfig.seeds.any { it.key == key }) {
-                                onError("Cette piste est déjà en mémoire.")
+                                onError("Cette piste est déjà enregistrée.")
                             } else {
                                 val added = SeedTrack(
                                     key = key,
@@ -1004,7 +1113,7 @@ private fun SeedsTabContent(
                                 onUpdateSeeds(
                                     listOf(added) + savedConfig.seeds,
                                     targetStyleId,
-                                    "Graine ajoutée : ${added.title}"
+                                    "Inspiration ajoutée : ${added.title}"
                                 )
                             }
                         }
@@ -1049,10 +1158,20 @@ private fun SeedsTabContent(
                         onError("Collez au moins une ligne valide.")
                         return@CmdPillButton
                     }
+                    val remaining = WidgetConfigStore.MAX_SEEDS_PER_STYLE - targetCount
+                    if (remaining <= 0) {
+                        onError("Limite de ${WidgetConfigStore.MAX_SEEDS_PER_STYLE} inspirations atteinte pour $targetLabel.")
+                        return@CmdPillButton
+                    }
                     scope.launch {
                         val existing = savedConfig.seeds.associateBy { it.key }.toMutableMap()
                         var addedCount = 0
+                        var skippedQuota = 0
                         entries.forEachIndexed { idx, (artist, title) ->
+                            if (addedCount >= remaining) {
+                                skippedQuota++
+                                return@forEachIndexed
+                            }
                             batchProgress = "RECHERCHE ${idx + 1}/${entries.size}..."
                             val hit = WidgetConfigStore.searchDeezerTracks("$artist $title".trim(), limit = 1)
                                 .firstOrNull()
@@ -1074,10 +1193,11 @@ private fun SeedsTabContent(
                         batchProgress = null
                         batchText = ""
                         showBatchInput = false
+                        val suffix = if (skippedQuota > 0) " ($skippedQuota ignorée(s), max ${WidgetConfigStore.MAX_SEEDS_PER_STYLE}/style)" else ""
                         onUpdateSeeds(
                             existing.values.sortedByDescending { it.addedAt },
                             targetStyleId,
-                            "$addedCount graine(s) importée(s)."
+                            "$addedCount inspiration(s) ajoutée(s)$suffix."
                         )
                     }
                 }
@@ -1109,7 +1229,8 @@ private fun SeedsTabContent(
             searchResults.forEachIndexed { idx, hit ->
                 if (idx > 0) Spacer(modifier = Modifier.height(5.dp))
                 val key = WidgetConfigStore.buildSeedKey(hit.title, hit.artist)
-                val alreadySaved = savedConfig.seeds.any { it.key == key }
+                val existingSeed = savedConfig.seeds.firstOrNull { it.key == key }
+                val alreadySaved = existingSeed != null
                 val bmp = hit.coverUrl?.let { coverCache[it] }
 
                 Row(
@@ -1138,9 +1259,11 @@ private fun SeedsTabContent(
                             if (alreadySaved) {
                                 onUpdateSeeds(
                                     savedConfig.seeds.filterNot { it.key == key },
-                                    targetStyleId,
-                                    "Graine retirée : ${hit.title}"
+                                    existingSeed?.styleId,
+                                    "Inspiration retirée : ${hit.title}"
                                 )
+                            } else if (!WidgetConfigStore.canAddSeedForStyle(savedConfig, targetStyleId)) {
+                                onError("Limite de ${WidgetConfigStore.MAX_SEEDS_PER_STYLE} inspirations atteinte pour $targetLabel.")
                             } else {
                                 val seed = SeedTrack(
                                     key = key,
@@ -1153,7 +1276,7 @@ private fun SeedsTabContent(
                                 onUpdateSeeds(
                                     listOf(seed) + savedConfig.seeds,
                                     targetStyleId,
-                                    "Graine ajoutée : ${hit.title}"
+                                    "Inspiration ajoutée : ${hit.title}"
                                 )
                             }
                         }
@@ -1165,16 +1288,21 @@ private fun SeedsTabContent(
 
     CmdCard(palette = palette) {
         CmdText(
-            text = "MORCEAUX EN MÉMOIRE (${savedConfig.seeds.size} / ${WidgetConfigStore.MAX_SEEDS})",
+            text = "INSPIRATIONS · $targetLabel ($targetCount / ${WidgetConfigStore.MAX_SEEDS_PER_STYLE})",
             color = palette.cmdGreenText,
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold
+        )
+        CmdText(
+            text = "Total tous styles (actifs et désactivés) : ${savedConfig.seeds.size}",
+            color = palette.textMuted,
+            fontSize = 9.sp
         )
         Spacer(modifier = Modifier.height(6.dp))
 
         if (savedConfig.seeds.isEmpty()) {
             CmdText(
-                text = "Aucune graine enregistrée. Ajoutez des morceaux ci-dessus pour orienter les recommandations dès le premier lancement.",
+                text = "Aucune inspiration enregistrée. Ajoutez des morceaux ci-dessus pour orienter les recommandations dès le premier lancement.",
                 color = palette.textMuted,
                 fontSize = 10.sp,
                 maxLines = 3
@@ -1182,7 +1310,12 @@ private fun SeedsTabContent(
         } else {
             savedConfig.seeds.forEachIndexed { idx, seed ->
                 if (idx > 0) Spacer(modifier = Modifier.height(5.dp))
-                val styleChip = seed.styleId?.let { id -> savedConfig.findStyle(id)?.chipLabel ?: "AUTO" } ?: "AUTO"
+                val styleObj = seed.styleId?.let { id -> savedConfig.findStyle(id) }
+                val styleChip = when {
+                    styleObj == null -> "AUTO"
+                    styleObj.enabled -> styleObj.chipLabel
+                    else -> "${styleObj.chipLabel} (OFF)"
+                }
 
                 if (pendingRemoveKey == seed.key) {
                     InlineConfirmBar(
@@ -1194,7 +1327,7 @@ private fun SeedsTabContent(
                             onUpdateSeeds(
                                 savedConfig.seeds.filterNot { it.key == seed.key },
                                 seed.styleId,
-                                "Graine retirée : ${seed.title}"
+                                "Inspiration retirée : ${seed.title}"
                             )
                             pendingRemoveKey = null
                         }
@@ -1214,7 +1347,12 @@ private fun SeedsTabContent(
                                 .background(palette.cardSurface)
                                 .padding(horizontal = 6.dp, vertical = 3.dp)
                         ) {
-                            CmdText(text = styleChip, color = palette.cmdGreenText, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                            CmdText(
+                                text = styleChip,
+                                color = if (styleObj?.enabled == false) palette.textMuted else palette.cmdGreenText,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
@@ -1235,17 +1373,6 @@ private fun SeedsTabContent(
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(8.dp))
-        CmdPillButton(
-            text = "AMORCER LES RECOMMANDATIONS",
-            bg = palette.cmdGreen,
-            fg = Color.Black,
-            modifier = Modifier.fillMaxWidth(),
-            height = 36.dp,
-            fontSize = 10.sp,
-            onClick = onPrimeNow
-        )
     }
 }
 
@@ -1257,7 +1384,6 @@ private fun SystemTabContent(
     onOpenListenerSettings: () -> Unit,
     onRefreshStatus: () -> Unit,
     onToggleAccents: (Boolean) -> Unit,
-    onToggleDynamicTint: (Boolean) -> Unit,
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
     onResetAll: () -> Unit
@@ -1339,23 +1465,8 @@ private fun SystemTabContent(
     }
 
     CmdCard(palette = palette) {
-        CmdText(text = "THÈME & SAUVEGARDE", color = palette.textMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+        CmdText(text = "SAUVEGARDE & RESET", color = palette.textMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold)
         Spacer(modifier = Modifier.height(6.dp))
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            CmdText(text = "Teinte dynamique (pochette)", color = palette.textPrimary, fontSize = 10.sp, modifier = Modifier.weight(1f))
-            CmdPillButton(
-                text = if (savedConfig.dynamicAppTint) "ON" else "OFF",
-                bg = if (savedConfig.dynamicAppTint) palette.cmdGreen else palette.pill,
-                fg = if (savedConfig.dynamicAppTint) Color.Black else palette.textMuted,
-                width = 48.dp,
-                height = 28.dp,
-                fontSize = 9.sp,
-                onClick = { onToggleDynamicTint(!savedConfig.dynamicAppTint) }
-            )
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-        CmdDottedLine(palette)
-        Spacer(modifier = Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             CmdPillButton(
                 text = "EXPORTER JSON",
@@ -1379,7 +1490,7 @@ private fun SystemTabContent(
         Spacer(modifier = Modifier.height(8.dp))
         if (confirmReset) {
             InlineConfirmBar(
-                label = "[ TOUT RÉINITIALISER (GENRES + GRAINES) ? ]",
+                label = "[ TOUT RÉINITIALISER (GENRES + INSPIRATIONS) ? ]",
                 confirmText = "RESET",
                 palette = palette,
                 onCancel = { confirmReset = false },
@@ -1452,6 +1563,7 @@ private fun CmdTextInput(
     minHeight: Dp = 38.dp,
     imeAction: ImeAction = ImeAction.Done,
     onImeAction: () -> Unit = {},
+    onFocusChanged: (Boolean) -> Unit = {},
     onValueChange: (String) -> Unit
 ) {
     Box(
@@ -1482,6 +1594,7 @@ private fun CmdTextInput(
             keyboardActions = KeyboardActions(onSearch = { onImeAction() }, onDone = { onImeAction() }),
             modifier = Modifier
                 .fillMaxWidth()
+                .onFocusChanged { onFocusChanged(it.isFocused) }
                 .heightIn(min = if (singleLine) 0.dp else (minHeight - 16.dp).coerceAtLeast(0.dp))
         )
     }
