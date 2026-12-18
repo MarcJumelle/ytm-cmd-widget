@@ -76,6 +76,9 @@ object MusicRepository {
     private const val POOL_MAX_AGE_MS = 24L * 60L * 60L * 1000L
     private const val MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
     private const val AMBIENT_ALGO_VERSION = 2
+    private const val LAUNCH_MATCH_WINDOW_MS = 15_000L
+    private const val MAX_RECENT_SLOT_IDS = 10
+
 
     private val KEY_ACTIVE_STYLE = stringPreferencesKey("active_style")
     private val KEY_LIKED_KEYS = stringSetPreferencesKey("liked_keys")
@@ -100,6 +103,9 @@ object MusicRepository {
 
     private val KEY_LAUNCHED_KEY = stringPreferencesKey("launched_track_key")
     private val KEY_LAUNCHED_VIDEO_ID = stringPreferencesKey("launched_video_id")
+    private val KEY_LAUNCHED_AT = longPreferencesKey("launched_at_ms")
+    private val KEY_RECENT_SLOT_IDS = stringPreferencesKey("recent_slot_ids")
+
 
     private val ioMutex = Mutex()
     private val coverMemoryCache = LruCache<String, Bitmap>(24)
@@ -253,15 +259,24 @@ object MusicRepository {
         ioMutex.withLock {
             val prefs = ctx.dataStore.data.first()
             val prevKey = prefs[KEY_NOW_TRACK_KEY]
+            val prevVideoId = prefs[KEY_NOW_VIDEO_ID]
             val prevCoverVersion = prefs[KEY_NOW_COVER_VERSION] ?: 0L
             val prevAmbientVersion = prefs[KEY_AMBIENT_VERSION] ?: 0
             val launchedKey = prefs[KEY_LAUNCHED_KEY]
             val launchedVideoId = prefs[KEY_LAUNCHED_VIDEO_ID]
+            val launchedAt = prefs[KEY_LAUNCHED_AT] ?: 0L
 
-            val trackChanged = prevKey != null && prevKey != normKey
+            val nowMs = System.currentTimeMillis()
+            val withinLaunchWindow = launchedAt > 0L && (nowMs - launchedAt) in 0L..LAUNCH_MATCH_WINDOW_MS
+            val trackChanged = prevKey != normKey
+
+            val launchExactMatch = !launchedVideoId.isNullOrBlank() && launchedKey == normKey
+            val launchWindowMatch = !launchedVideoId.isNullOrBlank() && trackChanged && withinLaunchWindow
+            val consumedLaunch = launchExactMatch || launchWindowMatch
+
             val resolvedVideoId = when {
-                launchedKey == normKey && !launchedVideoId.isNullOrBlank() -> launchedVideoId
-                !trackChanged -> prefs[KEY_NOW_VIDEO_ID]
+                consumedLaunch -> launchedVideoId
+                !trackChanged -> prevVideoId
                 else -> null
             }
 
@@ -270,40 +285,68 @@ object MusicRepository {
             var newCoverVersion = prevCoverVersion
             val coverFile = currentCoverFile(ctx)
 
-            when (coverUpdate) {
-                is CoverUpdate.Provided -> {
-                    val rawBmp = coverUpdate.bitmap
-                    if (!rawBmp.isRecycled) {
-                        val square = cropAndScaleToSquare(rawBmp, TrackConstants.COVER_SIZE_PX)
-                        newAmbient = extractAmbientColor(square)
-                        newAmbientVersion = AMBIENT_ALGO_VERSION
-                        if (saveBitmapAtomically(coverFile, square)) {
-                            newCoverVersion = System.currentTimeMillis()
-                            coverMemoryCache.put("__current__@$newCoverVersion", square)
+            // Priorise toujours la jaquette carrée en cache de la suggestion lancée
+            val suggestionCoverFile = resolvedVideoId?.let { artCacheFile(ctx, it) }
+            val hasSuggestionCover = suggestionCoverFile != null && suggestionCoverFile.exists()
+            val shouldApplySuggestionCover = hasSuggestionCover && (
+                trackChanged ||
+                    prevVideoId != resolvedVideoId ||
+                    prevCoverVersion == 0L ||
+                    !coverFile.exists()
+                )
+
+            var appliedSuggestionCover = false
+            if (shouldApplySuggestionCover && suggestionCoverFile != null) {
+                val suggestionBmp = decodeSquareBitmapFromFile(suggestionCoverFile)
+                if (suggestionBmp != null) {
+                    newAmbient = extractAmbientColor(suggestionBmp)
+                    newAmbientVersion = AMBIENT_ALGO_VERSION
+                    if (saveBitmapAtomically(coverFile, suggestionBmp)) {
+                        newCoverVersion = if (nowMs > prevCoverVersion) nowMs else prevCoverVersion + 1L
+                        coverMemoryCache.put("__current__@$newCoverVersion", suggestionBmp)
+                    }
+                    appliedSuggestionCover = true
+                }
+            }
+
+            // Empêche une capture vidéo ultérieure d'écraser la jaquette de suggestion
+            if (!appliedSuggestionCover && !(hasSuggestionCover && !trackChanged)) {
+                when (coverUpdate) {
+                    is CoverUpdate.Provided -> {
+                        val rawBmp = coverUpdate.bitmap
+                        if (!rawBmp.isRecycled) {
+                            val square = cropAndScaleToSquare(rawBmp, TrackConstants.COVER_SIZE_PX)
+                            newAmbient = extractAmbientColor(square)
+                            newAmbientVersion = AMBIENT_ALGO_VERSION
+                            if (saveBitmapAtomically(coverFile, square)) {
+                                newCoverVersion = if (nowMs > prevCoverVersion) nowMs else prevCoverVersion + 1L
+                                coverMemoryCache.put("__current__@$newCoverVersion", square)
+                            }
                         }
                     }
-                }
-                CoverUpdate.Clear -> {
-                    if (coverFile.exists()) coverFile.delete()
-                    newAmbient = TrackConstants.DEFAULT_AMBIENT_COLOR
-                    newAmbientVersion = AMBIENT_ALGO_VERSION
-                    newCoverVersion = 0L
-                }
-                CoverUpdate.Keep -> {
-                    if (trackChanged && !coverFile.exists()) {
+                    CoverUpdate.Clear -> {
+                        if (coverFile.exists()) coverFile.delete()
                         newAmbient = TrackConstants.DEFAULT_AMBIENT_COLOR
                         newAmbientVersion = AMBIENT_ALGO_VERSION
                         newCoverVersion = 0L
-                    } else if (prevAmbientVersion != AMBIENT_ALGO_VERSION && coverFile.exists()) {
-                        decodeSquareBitmapFromFile(coverFile)?.let { cachedBmp ->
-                            newAmbient = extractAmbientColor(cachedBmp)
+                    }
+                    CoverUpdate.Keep -> {
+                        if (trackChanged && !coverFile.exists()) {
+                            newAmbient = TrackConstants.DEFAULT_AMBIENT_COLOR
                             newAmbientVersion = AMBIENT_ALGO_VERSION
+                            newCoverVersion = 0L
+                        } else if (prevAmbientVersion != AMBIENT_ALGO_VERSION && coverFile.exists()) {
+                            decodeSquareBitmapFromFile(coverFile)?.let { cachedBmp ->
+                                newAmbient = extractAmbientColor(cachedBmp)
+                                newAmbientVersion = AMBIENT_ALGO_VERSION
+                            }
                         }
                     }
                 }
             }
 
             val changed = prevKey != normKey ||
+                prevVideoId != resolvedVideoId ||
                 prefs[KEY_NOW_TITLE] != safeTitle ||
                 prefs[KEY_NOW_ARTIST] != safeArtist ||
                 prefs[KEY_NOW_PLAYING] != playing ||
@@ -311,25 +354,33 @@ object MusicRepository {
                 prevAmbientVersion != newAmbientVersion ||
                 prefs[KEY_NOW_COVER_VERSION] != newCoverVersion
 
-            if (changed) {
+            if (changed || consumedLaunch) {
                 ctx.dataStore.edit { editPrefs ->
-                    editPrefs[KEY_NOW_TITLE] = safeTitle
-                    editPrefs[KEY_NOW_ARTIST] = safeArtist
-                    editPrefs[KEY_NOW_PLAYING] = playing
-                    editPrefs[KEY_NOW_AMBIENT] = newAmbient
-                    editPrefs[KEY_AMBIENT_VERSION] = newAmbientVersion
-                    editPrefs[KEY_NOW_TRACK_KEY] = normKey
-                    editPrefs[KEY_NOW_COVER_VERSION] = newCoverVersion
-                    if (resolvedVideoId != null) {
-                        editPrefs[KEY_NOW_VIDEO_ID] = resolvedVideoId
-                    } else {
-                        editPrefs.remove(KEY_NOW_VIDEO_ID)
+                    if (changed) {
+                        editPrefs[KEY_NOW_TITLE] = safeTitle
+                        editPrefs[KEY_NOW_ARTIST] = safeArtist
+                        editPrefs[KEY_NOW_PLAYING] = playing
+                        editPrefs[KEY_NOW_AMBIENT] = newAmbient
+                        editPrefs[KEY_AMBIENT_VERSION] = newAmbientVersion
+                        editPrefs[KEY_NOW_TRACK_KEY] = normKey
+                        editPrefs[KEY_NOW_COVER_VERSION] = newCoverVersion
+                        if (resolvedVideoId != null) {
+                            editPrefs[KEY_NOW_VIDEO_ID] = resolvedVideoId
+                        } else {
+                            editPrefs.remove(KEY_NOW_VIDEO_ID)
+                        }
+                    }
+                    if (consumedLaunch) {
+                        editPrefs.remove(KEY_LAUNCHED_KEY)
+                        editPrefs.remove(KEY_LAUNCHED_VIDEO_ID)
+                        editPrefs.remove(KEY_LAUNCHED_AT)
                     }
                 }
             }
             changed
         }
     }
+
 
     suspend fun updatePlayingFlag(context: Context, playing: Boolean) = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
@@ -351,16 +402,115 @@ object MusicRepository {
     suspend fun getCurrentTitle(context: Context): String =
         appContext(context).dataStore.data.first()[KEY_NOW_TITLE] ?: TrackConstants.DEFAULT_TITLE
 
-    suspend fun recordLaunchedTrack(context: Context, track: TrackSuggestion) = withContext(Dispatchers.IO) {
+        suspend fun recordLaunchedTrack(context: Context, track: TrackSuggestion) = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
         val normKey = TrackUtils.normalizeTrackKey(track.title, track.artist)
         ioMutex.withLock {
+            val cachedFile = artCacheFile(ctx, track.videoId)
+            if (cachedFile.exists()) {
+                touchFile(cachedFile)
+            }
             ctx.dataStore.edit { prefs ->
                 prefs[KEY_LAUNCHED_KEY] = normKey
                 prefs[KEY_LAUNCHED_VIDEO_ID] = track.videoId
+                prefs[KEY_LAUNCHED_AT] = System.currentTimeMillis()
             }
         }
     }
+
+    suspend fun replaceSlotWithNewTrack(
+        context: Context,
+        slotIndex: Int,
+        launchedVideoId: String
+    ): Pair<String, Boolean>? = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        ioMutex.withLock {
+            val prefs = ctx.dataStore.data.first()
+            val activeStyle = prefs[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
+            val disliked = prefs[KEY_DISLIKED_KEYS] ?: emptySet()
+            val liked = prefs[KEY_LIKED_KEYS] ?: emptySet()
+
+            val currentSlots = parseTracksFromJson(prefs[KEY_CURRENT_SLOTS_JSON])
+                .filter { it.style == activeStyle }
+                .ifEmpty { loadSavedStyleSlots(ctx, activeStyle) }
+                .ifEmpty { TrackConstants.fallbackTracksFor(activeStyle) }
+                .take(TrackConstants.SLOTS_COUNT)
+                .toMutableList()
+
+            val target = currentSlots.getOrNull(slotIndex) ?: return@withLock null
+            if (target.videoId != launchedVideoId) return@withLock null
+
+            val recentIds = prefs[KEY_RECENT_SLOT_IDS]
+                ?.split(",")
+                ?.filter { it.isNotBlank() }
+                ?.toMutableList()
+                ?: mutableListOf()
+            recentIds.remove(launchedVideoId)
+            recentIds.add(launchedVideoId)
+            while (recentIds.size > MAX_RECENT_SLOT_IDS) {
+                recentIds.removeAt(0)
+            }
+
+            val currentIds = currentSlots.map { it.videoId }.toSet()
+            val otherIds = currentSlots
+                .filterIndexed { idx, _ -> idx != slotIndex }
+                .map { it.videoId }
+                .toSet()
+
+            val diskPool = loadPoolFromDisk(ctx, activeStyle)
+            val pool = if (diskPool.isNotEmpty()) diskPool else TrackConstants.fallbackTracksFor(activeStyle)
+
+            val allowed = pool.filter { track ->
+                val key = TrackUtils.normalizeTrackKey(track.title, track.artist)
+                track.videoId !in disliked && key !in disliked && track.videoId !in currentIds
+            }
+
+            val freshCandidates = allowed.filterNot { it.videoId in recentIds }
+            val online = isOnline(ctx)
+            val candidatePool = when {
+                freshCandidates.isNotEmpty() -> {
+                    if (!online) freshCandidates.filter { artCacheFile(ctx, it.videoId).exists() }.ifEmpty { freshCandidates }
+                    else freshCandidates
+                }
+                allowed.isNotEmpty() -> {
+                    if (!online) allowed.filter { artCacheFile(ctx, it.videoId).exists() }.ifEmpty { allowed }
+                    else allowed
+                }
+                else -> emptyList()
+            }
+
+            val replacement = candidatePool
+                .sortedByDescending { track ->
+                    val key = TrackUtils.normalizeTrackKey(track.title, track.artist)
+                    track.videoId in liked || key in liked
+                }
+                .take(12)
+                .shuffled()
+                .firstOrNull { it.videoId !in otherIds && it.videoId != launchedVideoId }
+
+            val updatedRecentStr = recentIds.joinToString(",")
+            if (replacement == null) {
+                ctx.dataStore.edit { it[KEY_RECENT_SLOT_IDS] = updatedRecentStr }
+                return@withLock null
+            }
+
+            currentSlots[slotIndex] = replacement
+            val json = serializeTracksToJson(currentSlots)
+            writeTextSafely(styleLastSlotsFile(ctx, activeStyle), json)
+
+            val needsArt = !artCacheFile(ctx, replacement.videoId).exists()
+            ctx.dataStore.edit { editPrefs ->
+                editPrefs[KEY_CURRENT_SLOTS_JSON] = json
+                editPrefs[KEY_SLOTS_VERSION] = System.currentTimeMillis()
+                editPrefs[KEY_RECENT_SLOT_IDS] = updatedRecentStr
+                if (needsArt) {
+                    editPrefs[KEY_IS_REFRESHING] = true
+                }
+            }
+            activeStyle to needsArt
+        }
+    }
+
 
     suspend fun getActiveStyle(context: Context): String =
         appContext(context).dataStore.data.first()[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
