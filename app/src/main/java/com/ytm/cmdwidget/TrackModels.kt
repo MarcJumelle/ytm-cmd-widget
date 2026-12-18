@@ -27,51 +27,58 @@ object TrackConstants {
     const val COVER_SIZE_PX = 160
     const val SLOTS_COUNT = 4
 
-    val STYLES: List<StyleConfig> = listOf(
-        StyleConfig(id = "Metal", chipLabel = "METAL", playlistId = "PLhQCJTkrHOwSX8LUnIMgaTq3chP1tiTut"),
-        StyleConfig(id = "Rock classique", chipLabel = "ROCK", playlistId = "PL3485902CC4FB6C67"),
-        StyleConfig(id = "Jazz", chipLabel = "JAZZ", playlistId = "PL8F6B0753B2BB128D"),
-        StyleConfig(id = "Electro", chipLabel = "ELECTRO", playlistId = "PLw-VjHDlEOgs658kAHR_LAaILBXb-s6Q5"),
-        StyleConfig(id = "Variété française", chipLabel = "FR", playlistId = "PL4fGSI1pDJn50iCQRBwXXUyGjYrMH5Pg1")
+    private val PLAYLIST_IDS: Map<String, String> = mapOf(
+        "metal" to "PLhQCJTkrHOwSX8LUnIMgaTq3chP1tiTut",
+        "rock" to "PL3485902CC4FB6C67",
+        "rock classique" to "PL3485902CC4FB6C67",
+        "jazz" to "PL8F6B0753B2BB128D",
+        "electro" to "PLw-VjHDlEOgs658kAHR_LAaILBXb-s6Q5",
+        "fr" to "PL4fGSI1pDJn50iCQRBwXXUyGjYrMH5Pg1",
+        "variété française" to "PL4fGSI1pDJn50iCQRBwXXUyGjYrMH5Pg1"
     )
+
+    val STYLES: List<StyleConfig> = WidgetConfigStore.DEFAULT_STYLES
 
     val DEFAULT_STYLE: String = STYLES.first().id
 
-    fun playlistIdFor(style: String): String =
-        STYLES.firstOrNull { it.id == style }?.playlistId ?: STYLES.first().playlistId
-
-    fun fallbackTracksFor(style: String): List<TrackSuggestion> = when (style) {
-        "Metal" -> listOf(
-            TrackSuggestion("E0ozmU9cJDg", "Master of Puppets", "Metallica", style),
-            TrackSuggestion("xnKhsTXoKCI", "Painkiller", "Judas Priest", style),
-            TrackSuggestion("delg2p7_f3w", "Fear of the Dark", "Iron Maiden", style),
-            TrackSuggestion("CSvFpBOe8eY", "Chop Suey!", "System Of A Down", style)
-        )
-        "Rock classique" -> listOf(
-            TrackSuggestion("fJ9rUzIMcZQ", "Bohemian Rhapsody", "Queen", style),
-            TrackSuggestion("QkF3oxziUI4", "Stairway to Heaven", "Led Zeppelin", style),
-            TrackSuggestion("1w7OgIMMRc4", "Sweet Child O' Mine", "Guns N' Roses", style),
-            TrackSuggestion("u9Dg-g7t2l4", "Wish You Were Here", "Pink Floyd", style)
-        )
-        "Jazz" -> listOf(
-            TrackSuggestion("zqNTltOGh5c", "So What", "Miles Davis", style),
-            TrackSuggestion("vmDDOFXSgAs", "Take Five", "Dave Brubeck", style),
-            TrackSuggestion("30FTr6G53VU", "Giant Steps", "John Coltrane", style),
-            TrackSuggestion("c5QfXjsoudU", "Autumn Leaves", "Chet Baker", style)
-        )
-        "Electro" -> listOf(
-            TrackSuggestion("FGBhQbmPwH8", "One More Time", "Daft Punk", style),
-            TrackSuggestion("gCYcHz2k5x0", "Animals", "Martin Garrix", style),
-            TrackSuggestion("IcrbM1l_BoI", "Wake Me Up", "Avicii", style),
-            TrackSuggestion("y6120QOlsfU", "Sandstorm", "Darude", style)
-        )
-        else -> listOf(
-            TrackSuggestion("K5KAc5CoCuk", "Dernière Danse", "Indila", style),
-            TrackSuggestion("oiKj0Z_Xnjc", "Papaoutai", "Stromae", style),
-            TrackSuggestion("zYxkezBw82Y", "La Bohème", "Charles Aznavour", style),
-            TrackSuggestion("7-uothzTaaQ", "L'Aventurier", "Indochine", style)
-        )
+    fun playlistIdFor(style: String): String {
+        val key = style.trim().lowercase(Locale.ROOT)
+        return PLAYLIST_IDS[key] ?: PLAYLIST_IDS.getValue("metal")
     }
+
+    fun fallbackTracksFor(style: String): List<TrackSuggestion> =
+        when (style.trim().lowercase(Locale.ROOT)) {
+            "metal" -> listOf(
+                TrackSuggestion("E0ozmU9cJDg", "Master of Puppets", "Metallica", style),
+                TrackSuggestion("xnKhsTXoKCI", "Painkiller", "Judas Priest", style),
+                TrackSuggestion("delg2p7_f3w", "Fear of the Dark", "Iron Maiden", style),
+                TrackSuggestion("CSvFpBOe8eY", "Chop Suey!", "System Of A Down", style)
+            )
+            "rock", "rock classique" -> listOf(
+                TrackSuggestion("fJ9rUzIMcZQ", "Bohemian Rhapsody", "Queen", style),
+                TrackSuggestion("QkF3oxziUI4", "Stairway to Heaven", "Led Zeppelin", style),
+                TrackSuggestion("1w7OgIMMRc4", "Sweet Child O' Mine", "Guns N' Roses", style),
+                TrackSuggestion("u9Dg-g7t2l4", "Wish You Were Here", "Pink Floyd", style)
+            )
+            "jazz" -> listOf(
+                TrackSuggestion("zqNTltOGh5c", "So What", "Miles Davis", style),
+                TrackSuggestion("vmDDOFXSgAs", "Take Five", "Dave Brubeck", style),
+                TrackSuggestion("30FTr6G53VU", "Giant Steps", "John Coltrane", style),
+                TrackSuggestion("c5QfXjsoudU", "Autumn Leaves", "Chet Baker", style)
+            )
+            "electro" -> listOf(
+                TrackSuggestion("FGBhQbmPwH8", "One More Time", "Daft Punk", style),
+                TrackSuggestion("gCYcHz2k5x0", "Animals", "Martin Garrix", style),
+                TrackSuggestion("IcrbM1l_BoI", "Wake Me Up", "Avicii", style),
+                TrackSuggestion("y6120QOlsfU", "Sandstorm", "Darude", style)
+            )
+            else -> listOf(
+                TrackSuggestion("K5KAc5CoCuk", "Dernière Danse", "Indila", style),
+                TrackSuggestion("oiKj0Z_Xnjc", "Papaoutai", "Stromae", style),
+                TrackSuggestion("zYxkezBw82Y", "La Bohème", "Charles Aznavour", style),
+                TrackSuggestion("7-uothzTaaQ", "L'Aventurier", "Indochine", style)
+            )
+        }
 }
 
 object TrackUtils {
