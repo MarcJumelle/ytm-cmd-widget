@@ -11,7 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
@@ -62,22 +62,15 @@ class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
 class YtmGlanceWidget : GlanceAppWidget() {
 
     companion object {
-        // 4x2 (compact / MVP 2) et 4x3 (complet / MVP 3)
-        private val COMPACT_SIZE = DpSize(220.dp, 120.dp)
-        private val EXPANDED_SIZE = DpSize(220.dp, 205.dp)
-
         val PARAM_STYLE = ActionParameters.Key<String>("style")
         val PARAM_SLOT_INDEX = ActionParameters.Key<Int>("slot_index")
     }
 
-    override val sizeMode: SizeMode = SizeMode.Responsive(
-        setOf(COMPACT_SIZE, EXPANDED_SIZE)
-    )
+    override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val initialState = MusicRepository.loadWidgetUiState(context)
 
-        // Si aucune pochette n'est encore en cache au premier ajout, lance le Worker
         if (initialState.suggestions.any { it.second == null }) {
             SuggestionsWorker.enqueue(context, initialState.activeStyle, forceNetwork = false)
         }
@@ -85,7 +78,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
         provideContent {
             val state by MusicRepository.observeWidgetUiState(context)
                 .collectAsState(initial = initialState)
-            val isCompact = LocalSize.current.height < 200.dp
+            val isCompact = LocalSize.current.height < 195.dp
 
             WidgetRoot(state = state, isCompact = isCompact)
         }
@@ -94,34 +87,34 @@ class YtmGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun WidgetRoot(state: WidgetUiState, isCompact: Boolean) {
         val cmdGreen = Color(0xFF38B05A)
-        val cmdGreenDim = Color(0x2238B05A)
+        val cmdGreenText = Color(0xFF46C96B)
         val textPrimary = Color(0xFFF5F5F5)
-        val textMuted = Color(0xFF8A8A8A)
+        val textMuted = Color(0xFFB4B4B4)
         val cardSurface = Color(state.playback.ambientColor)
-        val pillDark = Color(0xFF1A1A1A)
-        val borderSubtle = Color(0xFF2E2E2E)
+        val borderColor = Color(state.playback.borderColor)
+        val pillColor = Color(state.playback.pillColor)
 
         if (isCompact) {
             CompactWidgetLayout(
                 state = state,
                 cmdGreen = cmdGreen,
-                cmdGreenDim = cmdGreenDim,
+                cmdGreenText = cmdGreenText,
                 textPrimary = textPrimary,
                 textMuted = textMuted,
                 cardSurface = cardSurface,
-                pillDark = pillDark,
-                borderSubtle = borderSubtle
+                pillColor = pillColor,
+                borderColor = borderColor
             )
         } else {
             ExpandedWidgetLayout(
                 state = state,
                 cmdGreen = cmdGreen,
-                cmdGreenDim = cmdGreenDim,
+                cmdGreenText = cmdGreenText,
                 textPrimary = textPrimary,
                 textMuted = textMuted,
                 cardSurface = cardSurface,
-                pillDark = pillDark,
-                borderSubtle = borderSubtle
+                pillColor = pillColor,
+                borderColor = borderColor
             )
         }
     }
@@ -133,18 +126,18 @@ class YtmGlanceWidget : GlanceAppWidget() {
     private fun CompactWidgetLayout(
         state: WidgetUiState,
         cmdGreen: Color,
-        cmdGreenDim: Color,
+        cmdGreenText: Color,
         textPrimary: Color,
         textMuted: Color,
         cardSurface: Color,
-        pillDark: Color,
-        borderSubtle: Color
+        pillColor: Color,
+        borderColor: Color
     ) {
         Box(
             modifier = GlanceModifier
                 .fillMaxWidth()
                 .wrapContentHeight()
-                .background(borderSubtle)
+                .background(borderColor)
                 .cornerRadius(20.dp)
                 .padding(1.dp)
         ) {
@@ -153,11 +146,11 @@ class YtmGlanceWidget : GlanceAppWidget() {
                     .fillMaxWidth()
                     .background(cardSurface)
                     .cornerRadius(19.dp)
-                    .padding(8.dp)
+                    .padding(horizontal = 9.dp, vertical = 8.dp)
             ) {
                 val pending = state.pendingDislike
                 if (pending != null) {
-                    DislikeConfirmBlock(pending, cmdGreen, textPrimary, textMuted, pillDark)
+                    DislikeConfirmBlock(pending, cmdGreen, cmdGreenText, textPrimary, textMuted, pillColor)
                 } else {
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
@@ -165,11 +158,11 @@ class YtmGlanceWidget : GlanceAppWidget() {
                     ) {
                         AlbumArtBox(
                             playback = state.playback,
-                            sizeDp = 50,
+                            sizeDp = 58,
                             cmdGreen = cmdGreen,
-                            borderSubtle = borderSubtle
+                            borderColor = borderColor
                         )
-                        Spacer(modifier = GlanceModifier.width(8.dp))
+                        Spacer(modifier = GlanceModifier.width(9.dp))
                         Column(
                             modifier = GlanceModifier.defaultWeight(),
                             horizontalAlignment = Alignment.Start
@@ -180,14 +173,14 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 contentScale = ContentScale.Fit,
                                 modifier = GlanceModifier
                                     .wrapContentWidth()
-                                    .height(15.dp)
+                                    .height(17.dp)
                             )
                             Text(
                                 text = state.playback.artist,
                                 maxLines = 1,
                                 style = TextStyle(
                                     color = ColorProvider(textMuted),
-                                    fontSize = 9.sp,
+                                    fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
                             )
@@ -196,32 +189,35 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 modifier = GlanceModifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                ControlPill("<<", pillDark, textPrimary, actionRunCallback<PrevAction>(), weight = 1f)
+                                ControlPill("<<", pillColor, textPrimary, actionRunCallback<PrevAction>(), heightDp = 32, fontSizeSp = 10)
                                 Spacer(modifier = GlanceModifier.width(4.dp))
                                 ControlPill(
                                     if (state.playback.isPlaying) "II" else "▶",
                                     cmdGreen,
                                     Color.Black,
                                     actionRunCallback<PlayPauseAction>(),
-                                    weight = 1.2f
+                                    heightDp = 32,
+                                    fontSizeSp = 11
                                 )
                                 Spacer(modifier = GlanceModifier.width(4.dp))
-                                ControlPill(">>", pillDark, textPrimary, actionRunCallback<NextAction>(), weight = 1f)
+                                ControlPill(">>", pillColor, textPrimary, actionRunCallback<NextAction>(), heightDp = 32, fontSizeSp = 10)
                                 Spacer(modifier = GlanceModifier.width(4.dp))
                                 ControlPill(
                                     if (state.isLiked) "♥" else "♡",
-                                    if (state.isLiked) cmdGreenDim else pillDark,
-                                    if (state.isLiked) cmdGreen else textMuted,
+                                    pillColor,
+                                    if (state.isLiked) cmdGreenText else textMuted,
                                     actionRunCallback<ToggleLikeAction>(),
-                                    weight = 0.9f
+                                    heightDp = 32,
+                                    fontSizeSp = 13
                                 )
                                 Spacer(modifier = GlanceModifier.width(4.dp))
                                 ControlPill(
                                     "✕",
-                                    pillDark,
+                                    pillColor,
                                     textMuted,
                                     actionRunCallback<RequestDislikeAction>(),
-                                    weight = 0.9f
+                                    heightDp = 32,
+                                    fontSizeSp = 12
                                 )
                             }
                         }
@@ -229,25 +225,32 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 }
 
                 Spacer(modifier = GlanceModifier.height(6.dp))
-                StyleChipsRow(state.activeStyle, cmdGreen, pillDark, textMuted, verticalPaddingDp = 5)
+                StyleChipsRow(state.activeStyle, cmdGreen, pillColor, textMuted, chipHeightDp = 30)
             }
         }
     }
 
     // ====================================================
-    // MODE COMPLET 4x3 (MVP 3) : Lecteur + 4 pochettes
+    // MODE COMPLET 4x3 (MVP 3) : Lecteur + 4 pochettes 1:1
     // ====================================================
     @Composable
     private fun ExpandedWidgetLayout(
         state: WidgetUiState,
         cmdGreen: Color,
-        cmdGreenDim: Color,
+        cmdGreenText: Color,
         textPrimary: Color,
         textMuted: Color,
         cardSurface: Color,
-        pillDark: Color,
-        borderSubtle: Color
+        pillColor: Color,
+        borderColor: Color
     ) {
+        val widgetSize = LocalSize.current
+        // Largeur utile : bordures (2dp) + padding (18dp) + 3 espaces min (20dp)
+        val maxFromWidth = (widgetSize.width.value - 40f) / 4f
+        // Hauteur hors pochettes : Bloc 1 (~137dp) + gap (6dp) + Bloc 2 hors pochettes (~57dp) + marge (2dp)
+        val maxFromHeight = widgetSize.height.value - 202f
+        val coverSizeDp = minOf(maxFromWidth, maxFromHeight).coerceIn(52f, 86f).dp
+
         Column(
             modifier = GlanceModifier
                 .fillMaxWidth()
@@ -258,7 +261,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .background(borderSubtle)
+                    .background(borderColor)
                     .cornerRadius(22.dp)
                     .padding(1.dp)
             ) {
@@ -267,11 +270,11 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         .fillMaxWidth()
                         .background(cardSurface)
                         .cornerRadius(21.dp)
-                        .padding(8.dp)
+                        .padding(horizontal = 9.dp, vertical = 8.dp)
                 ) {
                     val pending = state.pendingDislike
                     if (pending != null) {
-                        DislikeConfirmBlock(pending, cmdGreen, textPrimary, textMuted, pillDark)
+                        DislikeConfirmBlock(pending, cmdGreen, cmdGreenText, textPrimary, textMuted, pillColor)
                     } else {
                         Row(
                             modifier = GlanceModifier.fillMaxWidth(),
@@ -279,17 +282,17 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         ) {
                             Box(
                                 modifier = GlanceModifier
-                                    .background(cmdGreenDim)
-                                    .cornerRadius(6.dp)
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .background(pillColor)
+                                    .cornerRadius(8.dp)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
                                 val badgeSuffix = if (state.isRefreshing) " ..." else ""
                                 Text(
                                     text = "● ${state.activeStyle.uppercase()}$badgeSuffix",
                                     maxLines = 1,
                                     style = TextStyle(
-                                        color = ColorProvider(cmdGreen),
-                                        fontSize = 9.sp,
+                                        color = ColorProvider(cmdGreenText),
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace
                                     )
@@ -300,14 +303,14 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
                             IconActionPill(
                                 symbol = if (state.isLiked) "♥" else "♡",
-                                bg = if (state.isLiked) cmdGreenDim else pillDark,
-                                fg = if (state.isLiked) cmdGreen else textMuted,
+                                bg = pillColor,
+                                fg = if (state.isLiked) cmdGreenText else textMuted,
                                 action = actionRunCallback<ToggleLikeAction>()
                             )
-                            Spacer(modifier = GlanceModifier.width(6.dp))
+                            Spacer(modifier = GlanceModifier.width(7.dp))
                             IconActionPill(
                                 symbol = "✕",
-                                bg = pillDark,
+                                bg = pillColor,
                                 fg = textMuted,
                                 action = actionRunCallback<RequestDislikeAction>()
                             )
@@ -321,9 +324,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         ) {
                             AlbumArtBox(
                                 playback = state.playback,
-                                sizeDp = 60,
+                                sizeDp = 68,
                                 cmdGreen = cmdGreen,
-                                borderSubtle = borderSubtle
+                                borderColor = borderColor
                             )
 
                             Spacer(modifier = GlanceModifier.width(10.dp))
@@ -338,7 +341,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     contentScale = ContentScale.Fit,
                                     modifier = GlanceModifier
                                         .wrapContentWidth()
-                                        .height(16.dp)
+                                        .height(18.dp)
                                 )
 
                                 Text(
@@ -346,7 +349,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     maxLines = 1,
                                     style = TextStyle(
                                         color = ColorProvider(textMuted),
-                                        fontSize = 10.sp,
+                                        fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 )
@@ -355,8 +358,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     text = "················································",
                                     maxLines = 1,
                                     style = TextStyle(
-                                        color = ColorProvider(cmdGreen),
+                                        color = ColorProvider(cmdGreenText),
                                         fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 )
@@ -367,25 +371,26 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                     modifier = GlanceModifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    ControlPill("<<", pillDark, textPrimary, actionRunCallback<PrevAction>(), weight = 1f)
+                                    ControlPill("<<", pillColor, textPrimary, actionRunCallback<PrevAction>(), heightDp = 32, fontSizeSp = 11)
                                     Spacer(modifier = GlanceModifier.width(5.dp))
                                     ControlPill(
                                         if (state.playback.isPlaying) "PAUSE" else "PLAY",
                                         cmdGreen,
                                         Color.Black,
                                         actionRunCallback<PlayPauseAction>(),
-                                        weight = 1.6f
+                                        heightDp = 32,
+                                        fontSizeSp = 10
                                     )
                                     Spacer(modifier = GlanceModifier.width(5.dp))
-                                    ControlPill(">>", pillDark, textPrimary, actionRunCallback<NextAction>(), weight = 1f)
+                                    ControlPill(">>", pillColor, textPrimary, actionRunCallback<NextAction>(), heightDp = 32, fontSizeSp = 11)
                                     Spacer(modifier = GlanceModifier.width(5.dp))
                                     ControlPill(
                                         "↻",
-                                        pillDark,
-                                        if (state.isRefreshing) textMuted else cmdGreen,
+                                        pillColor,
+                                        if (state.isRefreshing) textMuted else cmdGreenText,
                                         actionRunCallback<RefreshSuggestionsAction>(),
-                                        weight = 0.9f,
-                                        fontSizeSp = 12
+                                        heightDp = 32,
+                                        fontSizeSp = 15
                                     )
                                 }
                             }
@@ -396,11 +401,11 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
             Spacer(modifier = GlanceModifier.height(6.dp))
 
-            // BLOC 2 : STYLES + 4 POCHETTES
+            // BLOC 2 : STYLES + 4 POCHETTES CARRÉES 1:1
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .background(borderSubtle)
+                    .background(borderColor)
                     .cornerRadius(22.dp)
                     .padding(1.dp)
             ) {
@@ -409,23 +414,24 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         .fillMaxWidth()
                         .background(cardSurface)
                         .cornerRadius(21.dp)
-                        .padding(8.dp)
+                        .padding(horizontal = 9.dp, vertical = 8.dp)
                 ) {
-                    StyleChipsRow(state.activeStyle, cmdGreen, pillDark, textMuted, verticalPaddingDp = 6)
+                    StyleChipsRow(state.activeStyle, cmdGreen, pillColor, textMuted, chipHeightDp = 32)
 
-                    Spacer(modifier = GlanceModifier.height(6.dp))
+                    Spacer(modifier = GlanceModifier.height(7.dp))
 
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         for (index in 0 until TrackConstants.SLOTS_COUNT) {
-                            if (index > 0) Spacer(modifier = GlanceModifier.width(6.dp))
+                            if (index > 0) Spacer(modifier = GlanceModifier.defaultWeight())
                             CoverSlot(
                                 item = state.suggestions.getOrNull(index),
                                 slotIndex = index,
-                                pillDark = pillDark,
-                                cmdGreen = cmdGreen
+                                coverSizeDp = coverSizeDp,
+                                pillColor = pillColor,
+                                cmdGreenText = cmdGreenText
                             )
                         }
                     }
@@ -438,72 +444,77 @@ class YtmGlanceWidget : GlanceAppWidget() {
     private fun DislikeConfirmBlock(
         pending: PendingDislike,
         cmdGreen: Color,
+        cmdGreenText: Color,
         textPrimary: Color,
         textMuted: Color,
-        pillDark: Color
+        pillColor: Color
     ) {
         Column(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .background(Color(0xFF0A0A0A))
+                .background(pillColor)
                 .cornerRadius(14.dp)
-                .padding(8.dp),
+                .padding(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = "[ EXCLURE CE MORCEAU ? ]",
                 style = TextStyle(
-                    color = ColorProvider(cmdGreen),
-                    fontSize = 10.sp,
+                    color = ColorProvider(cmdGreenText),
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
             )
-            Spacer(modifier = GlanceModifier.height(4.dp))
+            Spacer(modifier = GlanceModifier.height(5.dp))
             Text(
                 text = pending.title,
                 maxLines = 1,
                 style = TextStyle(
                     color = ColorProvider(textPrimary),
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     textAlign = TextAlign.Center
                 )
             )
-            Spacer(modifier = GlanceModifier.height(6.dp))
+            Spacer(modifier = GlanceModifier.height(8.dp))
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
                     modifier = GlanceModifier
-                        .background(pillDark)
-                        .cornerRadius(8.dp)
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                        .clickable(actionRunCallback<CancelDislikeAction>())
+                        .height(34.dp)
+                        .background(Color(0xFF262626))
+                        .cornerRadius(9.dp)
+                        .padding(horizontal = 18.dp)
+                        .clickable(actionRunCallback<CancelDislikeAction>()),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "ANNULER",
                         style = TextStyle(
                             color = ColorProvider(textMuted),
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
                         )
                     )
                 }
-                Spacer(modifier = GlanceModifier.width(10.dp))
+                Spacer(modifier = GlanceModifier.width(12.dp))
                 Box(
                     modifier = GlanceModifier
+                        .height(34.dp)
                         .background(cmdGreen)
-                        .cornerRadius(8.dp)
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                        .clickable(actionRunCallback<ConfirmDislikeAction>())
+                        .cornerRadius(9.dp)
+                        .padding(horizontal = 18.dp)
+                        .clickable(actionRunCallback<ConfirmDislikeAction>()),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "MASQUER",
                         style = TextStyle(
                             color = ColorProvider(Color.Black),
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
                         )
@@ -518,12 +529,12 @@ class YtmGlanceWidget : GlanceAppWidget() {
         playback: PlaybackSnapshot,
         sizeDp: Int,
         cmdGreen: Color,
-        borderSubtle: Color
+        borderColor: Color
     ) {
         Box(
             modifier = GlanceModifier
                 .size(sizeDp.dp)
-                .background(if (playback.isPlaying) cmdGreen else borderSubtle)
+                .background(if (playback.isPlaying) cmdGreen else borderColor)
                 .cornerRadius(13.dp)
                 .padding(1.dp),
             contentAlignment = Alignment.Center
@@ -549,7 +560,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         text = "YTM",
                         style = TextStyle(
                             color = ColorProvider(cmdGreen),
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
                         )
@@ -563,9 +574,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
     private fun StyleChipsRow(
         activeStyle: String,
         cmdGreen: Color,
-        pillDark: Color,
+        pillColor: Color,
         textMuted: Color,
-        verticalPaddingDp: Int
+        chipHeightDp: Int
     ) {
         Row(
             modifier = GlanceModifier.fillMaxWidth(),
@@ -577,9 +588,10 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 Box(
                     modifier = GlanceModifier
                         .defaultWeight()
-                        .background(if (selected) cmdGreen else pillDark)
-                        .cornerRadius(8.dp)
-                        .padding(horizontal = 2.dp, vertical = verticalPaddingDp.dp)
+                        .height(chipHeightDp.dp)
+                        .background(if (selected) cmdGreen else pillColor)
+                        .cornerRadius(9.dp)
+                        .padding(horizontal = 2.dp)
                         .clickable(
                             actionRunCallback<SelectStyleAction>(
                                 actionParametersOf(PARAM_STYLE to style.id)
@@ -592,7 +604,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         maxLines = 1,
                         style = TextStyle(
                             color = ColorProvider(if (selected) Color.Black else textMuted),
-                            fontSize = 8.sp,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                             textAlign = TextAlign.Center
@@ -604,11 +616,12 @@ class YtmGlanceWidget : GlanceAppWidget() {
     }
 
     @Composable
-    private fun RowScope.CoverSlot(
+    private fun CoverSlot(
         item: Pair<TrackSuggestion, Bitmap?>?,
         slotIndex: Int,
-        pillDark: Color,
-        cmdGreen: Color
+        coverSizeDp: Dp,
+        pillColor: Color,
+        cmdGreenText: Color
     ) {
         val track = item?.first
         val bmp = item?.second
@@ -624,8 +637,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
         Box(
             modifier = GlanceModifier
-                .defaultWeight()
-                .height(60.dp)
+                .size(coverSizeDp)
                 .then(clickModifier),
             contentAlignment = Alignment.Center
         ) {
@@ -636,21 +648,21 @@ class YtmGlanceWidget : GlanceAppWidget() {
                     contentScale = ContentScale.Crop,
                     modifier = GlanceModifier
                         .fillMaxSize()
-                        .cornerRadius(11.dp)
+                        .cornerRadius(12.dp)
                 )
             } else {
                 Box(
                     modifier = GlanceModifier
                         .fillMaxSize()
-                        .background(pillDark)
-                        .cornerRadius(11.dp),
+                        .background(pillColor)
+                        .cornerRadius(12.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "▶",
                         style = TextStyle(
-                            color = ColorProvider(cmdGreen),
-                            fontSize = 14.sp
+                            color = ColorProvider(cmdGreenText),
+                            fontSize = 16.sp
                         )
                     )
                 }
@@ -667,9 +679,10 @@ class YtmGlanceWidget : GlanceAppWidget() {
     ) {
         Box(
             modifier = GlanceModifier
+                .width(42.dp)
+                .height(32.dp)
                 .background(bg)
-                .cornerRadius(8.dp)
-                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .cornerRadius(9.dp)
                 .clickable(action),
             contentAlignment = Alignment.Center
         ) {
@@ -677,7 +690,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 text = symbol,
                 style = TextStyle(
                     color = ColorProvider(fg),
-                    fontSize = 11.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
@@ -691,15 +704,15 @@ class YtmGlanceWidget : GlanceAppWidget() {
         bgColor: Color,
         fgColor: Color,
         action: Action,
-        weight: Float,
-        fontSizeSp: Int = 9
+        heightDp: Int = 32,
+        fontSizeSp: Int = 10
     ) {
         Box(
             modifier = GlanceModifier
                 .defaultWeight()
+                .height(heightDp.dp)
                 .background(bgColor)
-                .cornerRadius(8.dp)
-                .padding(vertical = 5.dp)
+                .cornerRadius(9.dp)
                 .clickable(action),
             contentAlignment = Alignment.Center
         ) {
@@ -851,7 +864,6 @@ class PlaySlotAction : ActionCallback {
             return
         }
 
-        // Attente séquentielle (zéro tempête de coroutines concurrentes)
         var started = false
         var elapsed = 0L
         while (elapsed < 2500L) {
