@@ -15,6 +15,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
 
 object DeezerRecommendationEngine {
@@ -59,6 +60,11 @@ object DeezerRecommendationEngine {
     private val YT_OWNER_RUN_REGEX =
         Regex("\"(?:ownerText|longBylineText)\"\\s*:\\s*\\{\\s*\"runs\"\\s*:\\s*\\[\\s*\\{\\s*\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
 
+    private val GENERIC_QUERY_STOP_WORDS = setOf(
+        "music", "musique", "best", "classic", "classique", "top", "hits",
+        "essentials", "modern", "old", "new", "mix", "songs", "the", "and"
+    )
+
     private data class HistoryEntry(
         val key: String,
         val title: String,
@@ -70,7 +76,9 @@ object DeezerRecommendationEngine {
         val lastPlayedAt: Long = 0L,
         val styles: List<String> = emptyList(),
         val tagsCheckedAt: Long = 0L,
-        val deezerArtistId: Long = 0L
+        val deezerArtistId: Long = 0L,
+        val isSeed: Boolean = false,
+        val seedStyleId: String? = null
     )
 
     private data class Candidate(
@@ -118,7 +126,7 @@ object DeezerRecommendationEngine {
     fun isExternalRecId(videoId: String): Boolean = videoId.startsWith(ID_PREFIX)
 
     fun syntheticTrackId(title: String, artist: String): String {
-        val raw = "${normalizeSimple(artist)}|${normalizeSimple(title)}"
+        val raw = historyKey(title, artist)
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(raw.toByteArray(Charsets.UTF_8))
         val hex = digest.take(6).joinToString("") { String.format(Locale.ROOT, "%02x", it) }
@@ -478,6 +486,14 @@ object DeezerRecommendationEngine {
             .trim()
     }
 
+    private fun stripAccentsLower(text: String): String =
+        Normalizer.normalize(text.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .trim()
+
+    private fun historyKey(title: String, artist: String): String =
+        "${normalizeSimple(artist)}|${normalizeSimple(title)}"
+
     private fun cleanArtist(raw: String): String {
         return raw
             .replace(Regex("\\s+-\\s+Topic$", RegexOption.IGNORE_CASE), "")
@@ -501,6 +517,90 @@ object DeezerRecommendationEngine {
             norm == "unknown artist"
     }
 
+    suspend fun applyConfigSeeds(
+        context: Context,
+        seeds: List<SeedTrack>
+    ) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val incomingByKey = LinkedHashMap<String, SeedTrack>()
+        for (seed in seeds) {
+            val title = cleanTitle(seed.title)
+            val artist = cleanArtist(seed.artist)
+            if (title.isBlank() || isKnownGenericArtist(artist)) continue
+            val key = historyKey(title, artist)
+            if (key == "|") continue
+            if (!incomingByKey.containsKey(key)) {
+                incomingByKey[key] = seed.copy(title = title, artist = artist)
+            }
+        }
+
+        historyMutex.withLock {
+            val map = loadHistoryLocked(appCtx)
+            var dirty = false
+
+            // Retire le statut de graine des morceaux supprimés de la config
+            val keysToRemove = mutableListOf<String>()
+            for ((k, entry) in map.toList()) {
+                if (entry.isSeed && k !in incomingByKey) {
+                    if (entry.playCount == 0 && entry.skipCount == 0 && !entry.liked && !entry.disliked) {
+                        keysToRemove.add(k)
+                    } else {
+                        map[k] = entry.copy(isSeed = false, seedStyleId = null)
+                    }
+                    dirty = true
+                }
+            }
+            keysToRemove.forEach { map.remove(it) }
+
+            // Fusionne les graines actives sans écraser playCount / skipCount / liked
+            for ((key, seed) in incomingByKey) {
+                val normalizedSeedStyle = seed.styleId?.let { styleKey(it) }?.takeIf { it.isNotBlank() }
+                val existing = map[key]
+                if (existing != null) {
+                    val mergedArtistId = if (existing.deezerArtistId == 0L && seed.deezerArtistId > 0L) {
+                        seed.deezerArtistId
+                    } else {
+                        existing.deezerArtistId
+                    }
+                    val mergedLastPlayed = maxOf(existing.lastPlayedAt, seed.addedAt)
+                    val retryTags = normalizedSeedStyle == null && existing.styles.isEmpty()
+                    // Ne réinitialise disliked que si le morceau vient d'être ajouté comme nouvelle graine
+                    val mergedDisliked = if (!existing.isSeed) false else existing.disliked
+                    val updated = existing.copy(
+                        title = seed.title,
+                        artist = seed.artist,
+                        deezerArtistId = mergedArtistId,
+                        lastPlayedAt = mergedLastPlayed,
+                        disliked = mergedDisliked,
+                        isSeed = true,
+                        seedStyleId = normalizedSeedStyle,
+                        tagsCheckedAt = if (retryTags) 0L else existing.tagsCheckedAt
+                    )
+                    if (updated != existing) {
+                        map[key] = updated
+                        dirty = true
+                    }
+                } else {
+                    map[key] = HistoryEntry(
+                        key = key,
+                        title = seed.title,
+                        artist = seed.artist,
+                        lastPlayedAt = seed.addedAt,
+                        deezerArtistId = seed.deezerArtistId,
+                        isSeed = true,
+                        seedStyleId = normalizedSeedStyle
+                    )
+                    dirty = true
+                }
+            }
+
+            if (dirty) {
+                pruneHistoryLocked(map)
+                saveHistoryLocked(appCtx, map)
+            }
+        }
+    }
+
     suspend fun onPlaybackObserved(
         context: Context,
         rawTitle: String,
@@ -513,7 +613,7 @@ object DeezerRecommendationEngine {
             return@withContext
         }
 
-        val key = "${normalizeSimple(artist)}|${normalizeSimple(title)}"
+        val key = historyKey(title, artist)
         if (key == "|") return@withContext
         val now = System.currentTimeMillis()
 
@@ -616,7 +716,7 @@ object DeezerRecommendationEngine {
             return@withContext
         }
 
-        val key = "${normalizeSimple(artist)}|${normalizeSimple(title)}"
+        val key = historyKey(title, artist)
         if (key == "|") return@withContext
         val now = System.currentTimeMillis()
 
@@ -650,9 +750,12 @@ object DeezerRecommendationEngine {
         isCancelled: () -> Boolean
     ): List<TrackSuggestion> = withContext(Dispatchers.IO) {
         val ctx = context.applicationContext
-        val wantedStyle = styleKey(style)
+        val wantedStyleId = styleKey(style)
+        val configuredStyles = WidgetConfigStore.get(ctx).styles
+        val styleConfig = configuredStyles.firstOrNull { styleKey(it.id) == wantedStyleId }
+        val apiQuery = styleConfig?.apiQuery?.trim()?.ifBlank { wantedStyleId } ?: wantedStyleId
 
-        tagPendingHistoryArtists(ctx, isCancelled)
+        tagPendingHistoryArtists(ctx, configuredStyles, isCancelled)
         if (isCancelled()) return@withContext emptyList()
 
         val historySnapshot = historyMutex.withLock {
@@ -666,11 +769,17 @@ object DeezerRecommendationEngine {
             .toSet()
 
         val seeds = historySnapshot
-            .filter { !it.disliked && it.styles.any { s -> styleKey(s) == wantedStyle } }
+            .filter { entry ->
+                !entry.disliked && if (entry.seedStyleId != null) {
+                    styleKey(entry.seedStyleId) == wantedStyleId
+                } else {
+                    entry.styles.any { s -> styleKey(s) == wantedStyleId }
+                }
+            }
             .sortedByDescending { entry ->
                 val ageDays = ((now - entry.lastPlayedAt).coerceAtLeast(0L) / 86_400_000.0)
                 val recencyBonus = 2.0 / (1.0 + ageDays / 7.0)
-                val likeBonus = if (entry.liked) 5.0 else 0.0
+                val likeBonus = if (entry.liked || entry.isSeed) 5.0 else 0.0
                 val playBonus = entry.playCount.coerceAtMost(10) * 1.3
                 val skipPenalty = entry.skipCount.coerceAtMost(6) * 0.9
                 likeBonus + playBonus + recencyBonus - skipPenalty
@@ -688,7 +797,7 @@ object DeezerRecommendationEngine {
             val t = cleanTitle(titleRaw)
             val a = cleanArtist(artistRaw)
             if (t.isBlank() || a.isBlank()) return
-            val normKey = "${normalizeSimple(a)}|${normalizeSimple(t)}"
+            val normKey = historyKey(t, a)
             if (normKey in dislikedTrackKeys || normKey in seedKeys) return
             val id = syntheticTrackId(t, a)
             val existing = candidatesById[id]
@@ -726,7 +835,7 @@ object DeezerRecommendationEngine {
         }
 
         if (candidatesById.size < 32) {
-            val queries = playlistQueriesForStyle(wantedStyle).shuffled().take(2)
+            val queries = playlistQueriesForStyle(wantedStyleId, apiQuery).shuffled().take(2)
             for (query in queries) {
                 if (isCancelled()) return@withContext emptyList()
                 val playlistIds = searchDeezerPlaylists(query, limit = 5).shuffled().take(2)
@@ -741,7 +850,7 @@ object DeezerRecommendationEngine {
         }
 
         if (candidatesById.size < 24) {
-            val genreId = resolveDeezerGenreId(wantedStyle)
+            val genreId = resolveDeezerGenreId(wantedStyleId, apiQuery)
             if (genreId > 0L) {
                 val artists = fetchDeezerGenreArtists(genreId).shuffled().take(6)
                 for (artistId in artists) {
@@ -823,15 +932,26 @@ object DeezerRecommendationEngine {
 
     private suspend fun tagPendingHistoryArtists(
         context: Context,
+        configuredStyles: List<StyleConfig>,
         isCancelled: () -> Boolean
     ) {
         val now = System.currentTimeMillis()
         val artistsToCheck = historyMutex.withLock {
-            loadHistoryLocked(context).values
-                .filter { !it.disliked && (it.tagsCheckedAt == 0L || now - it.tagsCheckedAt > MAX_TAG_AGE_MS) }
-                .sortedByDescending { it.lastPlayedAt }
+            val pending = loadHistoryLocked(context).values
+                .filter {
+                    !it.disliked &&
+                        !(it.isSeed && it.seedStyleId != null && it.playCount == 0 && !it.liked) &&
+                        (it.tagsCheckedAt == 0L || now - it.tagsCheckedAt > MAX_TAG_AGE_MS)
+                }
+            val hasUntaggedAutoSeeds = pending.any { it.isSeed && it.seedStyleId == null }
+            val limit = if (hasUntaggedAutoSeeds) 5 else 3
+            pending
+                .sortedWith(
+                    compareByDescending<HistoryEntry> { it.isSeed && it.seedStyleId == null }
+                        .thenByDescending { it.lastPlayedAt }
+                )
                 .distinctBy { normalizeSimple(it.artist) }
-                .take(3)
+                .take(limit)
                 .map { it.artist }
         }
         if (artistsToCheck.isEmpty()) return
@@ -840,7 +960,11 @@ object DeezerRecommendationEngine {
         for (artist in artistsToCheck) {
             if (isCancelled()) return
             val info = fetchMusicBrainzArtistTags(artist) ?: continue
-            resolved[normalizeSimple(artist)] = mapTagsAndCountryToStyles(info.first, info.second)
+            resolved[normalizeSimple(artist)] = mapTagsAndCountryToStyles(
+                country = info.first,
+                tags = info.second,
+                configuredStyles = configuredStyles
+            )
         }
         if (resolved.isEmpty()) return
 
@@ -937,64 +1061,104 @@ object DeezerRecommendationEngine {
 
     private fun mapTagsAndCountryToStyles(
         country: String,
-        tags: List<Pair<String, Int>>
+        tags: List<Pair<String, Int>>,
+        configuredStyles: List<StyleConfig>
     ): List<String> {
-        val scores = mutableMapOf(
-            "metal" to 0,
-            "rock" to 0,
-            "jazz" to 0,
-            "electro" to 0,
-            "fr" to 0
-        )
-        var hasPopOrChansonCue = false
+        val scores = mutableMapOf<String, Int>()
+        configuredStyles.forEach { scores[styleKey(it.id)] = 0 }
 
-        for ((rawName, weight) in tags) {
-            val tag = rawName.lowercase(Locale.ROOT)
-            val w = weight.coerceIn(1, 100)
-
-            if (tag.contains("metal") || tag.contains("thrash") || tag.contains("metalcore") ||
+        fun isMetal(tag: String) =
+            tag.contains("metal") || tag.contains("thrash") || tag.contains("metalcore") ||
                 tag.contains("deathcore") || tag.contains("doom") || tag.contains("sludge") ||
                 tag.contains("djent") || tag.contains("grind")
-            ) {
-                scores["metal"] = scores.getValue("metal") + w
-            }
-            if (tag.contains("jazz") || tag.contains("bebop") || tag.contains("bossa") ||
+
+        fun isJazz(tag: String) =
+            tag.contains("jazz") || tag.contains("bebop") || tag.contains("bossa") ||
                 tag.contains("swing") || tag.contains("acid jazz") || tag.contains("nu jazz")
-            ) {
-                scores["jazz"] = scores.getValue("jazz") + w
-            }
-            if (tag.contains("electronic") || tag.contains("electro") || tag.contains("techno") ||
+
+        fun isElectro(tag: String) =
+            tag.contains("electronic") || tag.contains("electro") || tag.contains("techno") ||
                 tag.contains("house") || tag.contains("trance") || tag.contains("dubstep") ||
                 tag.contains("drum and bass") || tag.contains("dnb") || tag.contains("synthwave") ||
                 tag.contains("edm") || tag.contains("trip-hop") || tag.contains("downtempo") ||
                 tag.contains("idm") || tag.contains("french touch")
-            ) {
-                scores["electro"] = scores.getValue("electro") + w
-            }
-            if (tag.contains("rock") || tag.contains("punk") || tag.contains("grunge") ||
+
+        fun isRock(tag: String) =
+            tag.contains("rock") || tag.contains("punk") || tag.contains("grunge") ||
                 tag.contains("shoegaze") || tag.contains("emo") || tag.contains("hardcore")
-            ) {
-                scores["rock"] = scores.getValue("rock") + w
-            }
-            if (tag.contains("french") || tag.contains("francais") || tag.contains("francaise") ||
+
+        fun isFr(tag: String) =
+            (tag.contains("french") || tag.contains("francais") || tag.contains("francaise") ||
                 tag.contains("chanson") || tag.contains("francophone") || tag.contains("variete") ||
-                tag.contains("rap fr")
-            ) {
-                if (!tag.contains("touch") && !tag.contains("metal") && !tag.contains("house")) {
-                    scores["fr"] = scores.getValue("fr") + w
+                tag.contains("rap fr")) &&
+                !tag.contains("touch") && !tag.contains("metal") && !tag.contains("house")
+
+        fun isRap(tag: String) =
+            tag.contains("rap") || tag.contains("hip hop") || tag.contains("hip-hop")
+
+        val normalizedTags = tags.map { (rawName, weight) ->
+            stripAccentsLower(rawName) to weight.coerceIn(1, 100)
+        }
+
+        val hasStrongNonFr = normalizedTags.any { (t, _) -> isMetal(t) || isJazz(t) || isElectro(t) || isRock(t) }
+        val hasPopOrChansonCue = normalizedTags.any { (t, _) ->
+            t.contains("pop") || t.contains("chanson") || isRap(t) ||
+                t.contains("r&b") || t.contains("soul") || t.contains("variete") || t.contains("folk")
+        }
+        val hasRapCue = normalizedTags.any { (t, _) -> isRap(t) }
+        val isFrArtist = country.equals("FR", ignoreCase = true) || normalizedTags.any { (t, _) -> isFr(t) }
+
+        val styleTokensById = configuredStyles.associate { cfg ->
+            val q = stripAccentsLower(cfg.apiQuery)
+            val tokens = q.split(Regex("[^a-z0-9]+"))
+                .filter { it.length >= 3 && it !in GENERIC_QUERY_STOP_WORDS }
+            styleKey(cfg.id) to (q to tokens)
+        }
+
+        for ((tag, w) in normalizedTags) {
+            for ((sid, pair) in styleTokensById) {
+                val (fullQuery, tokens) = pair
+                val delta = when {
+                    fullQuery == "metal" -> if (isMetal(tag)) w else 0
+                    fullQuery == "jazz" -> if (isJazz(tag)) w else 0
+                    fullQuery == "electronic" -> if (isElectro(tag)) w else 0
+                    fullQuery == "classic rock" || fullQuery == "rock" -> if (isRock(tag)) w else 0
+                    fullQuery == "french pop" -> if (isFr(tag)) w else 0
+                    fullQuery == "french rap" -> when {
+                        tag.contains("rap fr") || tag.contains("french rap") -> w * 2
+                        isFrArtist && isRap(tag) -> w * 2
+                        else -> 0
+                    }
+                    fullQuery == "synthwave" -> if (tag.contains("synthwave") || tag.contains("retrowave")) w * 2 else 0
+                    fullQuery == "lo-fi" -> if (tag.contains("lo-fi") || tag.contains("lofi") || tag.contains("lo fi")) w * 2 else 0
+                    fullQuery == "hip hop" -> if (isRap(tag)) w else 0
+                    fullQuery == "classical" -> if (tag.contains("classical") || tag.contains("classique")) w * 2 else 0
+                    fullQuery.isNotBlank() && tag.contains(fullQuery) -> w * 2
+                    else -> tokens.sumOf { tok ->
+                        if (tok == "french" && (tag.contains("touch") || tag.contains("metal") || tag.contains("house"))) {
+                            0
+                        } else if (tag.contains(tok)) {
+                            w
+                        } else {
+                            0
+                        }
+                    }
                 }
-            }
-            if (tag.contains("pop") || tag.contains("chanson") || tag.contains("hip hop") ||
-                tag.contains("rap") || tag.contains("r&b") || tag.contains("soul") ||
-                tag.contains("variete") || tag.contains("folk")
-            ) {
-                hasPopOrChansonCue = true
+                if (delta > 0) {
+                    scores[sid] = (scores[sid] ?: 0) + delta
+                }
             }
         }
 
-        val dominantNonFr = listOf("metal", "jazz", "electro", "rock").maxOf { scores.getValue(it) }
-        if (country.equals("FR", ignoreCase = true) && (hasPopOrChansonCue || dominantNonFr == 0)) {
-            scores["fr"] = scores.getValue("fr") + 12
+        if (country.equals("FR", ignoreCase = true)) {
+            for ((sid, pair) in styleTokensById) {
+                val fullQuery = pair.first
+                if (fullQuery == "french pop" && (hasPopOrChansonCue || !hasStrongNonFr)) {
+                    scores[sid] = (scores[sid] ?: 0) + 12
+                } else if (fullQuery == "french rap" && hasRapCue) {
+                    scores[sid] = (scores[sid] ?: 0) + 12
+                }
+            }
         }
 
         val topScore = scores.values.maxOrNull() ?: 0
@@ -1007,13 +1171,22 @@ object DeezerRecommendationEngine {
             .map { it.key }
     }
 
-    private fun playlistQueriesForStyle(wantedStyle: String): List<String> = when (wantedStyle) {
-        "metal" -> listOf("heavy metal classics", "metal essentials", "modern metal")
-        "rock" -> listOf("classic rock essentials", "alternative rock hits", "rock legends")
-        "jazz" -> listOf("jazz classics", "modern jazz", "nu jazz")
-        "electro" -> listOf("electro french touch", "electronic classics", "house essentials")
-        "fr" -> listOf("chanson francaise", "variete francaise", "pop francaise", "rap francais")
-        else -> listOf(wantedStyle)
+    private fun playlistQueriesForStyle(wantedStyleId: String, apiQuery: String): List<String> {
+        val q = apiQuery.trim().lowercase(Locale.ROOT)
+        val defaults = when (wantedStyleId) {
+            "metal" -> if (q == "metal") listOf("heavy metal classics", "metal essentials", "modern metal") else null
+            "rock" -> if (q == "classic rock") listOf("classic rock essentials", "alternative rock hits", "rock legends") else null
+            "jazz" -> if (q == "jazz") listOf("jazz classics", "modern jazz", "nu jazz") else null
+            "electro" -> if (q == "electronic") listOf("electro french touch", "electronic classics", "house essentials") else null
+            "fr" -> if (q == "french pop") listOf("chanson francaise", "variete francaise", "pop francaise", "rap francais") else null
+            else -> null
+        }
+        if (defaults != null) return defaults
+        return when (stripAccentsLower(q)) {
+            "french pop" -> listOf("chanson francaise", "variete francaise", "pop francaise")
+            "french rap" -> listOf("rap francais", "rap fr", "french rap essentials")
+            else -> listOf(q, "$q essentials", "best $q").distinct()
+        }
     }
 
     private suspend fun resolveAndCacheDeezerArtistId(context: Context, seed: HistoryEntry): Long {
@@ -1120,7 +1293,7 @@ object DeezerRecommendationEngine {
         return parseDeezerTrackList(body)
     }
 
-    private fun resolveDeezerGenreId(wantedStyle: String): Long {
+    private fun resolveDeezerGenreId(wantedStyleId: String, apiQuery: String): Long {
         val genres = cachedDeezerGenres ?: run {
             val body = httpGet("$DEEZER_API/genre", DEEZER_USER_AGENT) ?: return 0L
             val parsed = try {
@@ -1129,7 +1302,7 @@ object DeezerRecommendationEngine {
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
                         val id = obj.optLong("id", 0L)
-                        val name = obj.optString("name").lowercase(Locale.ROOT)
+                        val name = stripAccentsLower(obj.optString("name"))
                         if (id > 0L && name.isNotBlank()) add(id to name)
                     }
                 }
@@ -1140,14 +1313,41 @@ object DeezerRecommendationEngine {
             parsed
         }
 
-        val keywords = when (wantedStyle) {
-            "metal" -> listOf("metal", "rock")
-            "rock" -> listOf("rock")
-            "jazz" -> listOf("jazz")
-            "electro" -> listOf("electro", "electronic", "dance")
-            "fr" -> listOf("chanson", "french", "pop")
-            else -> listOf(wantedStyle)
-        }
+        val q = stripAccentsLower(apiQuery)
+        val keywords = when (wantedStyleId) {
+            "metal" -> if (q == "metal") listOf("metal", "rock") else null
+            "rock" -> if (q == "classic rock") listOf("rock") else null
+            "jazz" -> if (q == "jazz") listOf("jazz") else null
+            "electro" -> if (q == "electronic") listOf("electro", "electronic", "dance") else null
+            "fr" -> if (q == "french pop") listOf("chanson", "french", "pop") else null
+            else -> null
+        } ?: buildList {
+            add(q)
+            when (q) {
+                "electronic", "house", "techno", "synthwave" -> {
+                    add("electro")
+                    add("dance")
+                }
+                "french pop" -> {
+                    add("chanson")
+                    add("french")
+                    add("pop")
+                }
+                "french rap", "hip hop" -> {
+                    add("rap")
+                    add("hip hop")
+                }
+                "soul funk" -> {
+                    add("soul")
+                    add("funk")
+                }
+                "classical" -> add("classique")
+            }
+            q.split(Regex("[^a-z0-9]+"))
+                .filter { it.length >= 3 && it !in GENERIC_QUERY_STOP_WORDS }
+                .forEach { add(it) }
+        }.distinct()
+
         for (kw in keywords) {
             val found = genres.firstOrNull { it.second.contains(kw) }
             if (found != null) return found.first
@@ -1240,7 +1440,7 @@ object DeezerRecommendationEngine {
         }
     }
 
-        private fun httpPostJson(
+    private fun httpPostJson(
         urlString: String,
         jsonBody: String,
         timeoutMs: Int = 2500,
@@ -1336,6 +1536,11 @@ object DeezerRecommendationEngine {
                             }
                         }
                     } else emptyList()
+                    val seedStyleId = if (obj.isNull("seedStyleId")) {
+                        null
+                    } else {
+                        obj.optString("seedStyleId").takeIf { it.isNotBlank() }
+                    }
 
                     result[key] = HistoryEntry(
                         key = key,
@@ -1348,7 +1553,9 @@ object DeezerRecommendationEngine {
                         lastPlayedAt = obj.optLong("lastPlayedAt", 0L),
                         styles = styles,
                         tagsCheckedAt = obj.optLong("tagsCheckedAt", 0L),
-                        deezerArtistId = obj.optLong("deezerArtistId", 0L)
+                        deezerArtistId = obj.optLong("deezerArtistId", 0L),
+                        isSeed = obj.optBoolean("isSeed", false),
+                        seedStyleId = seedStyleId
                     )
                 }
             }
@@ -1360,7 +1567,7 @@ object DeezerRecommendationEngine {
     private fun pruneHistoryLocked(map: MutableMap<String, HistoryEntry>) {
         if (map.size <= MAX_HISTORY_ENTRIES) return
         val toRemove = map.values
-            .filter { !it.liked && !it.disliked }
+            .filter { !it.liked && !it.disliked && !it.isSeed }
             .sortedBy { it.lastPlayedAt }
             .take(map.size - MAX_HISTORY_ENTRIES)
         toRemove.forEach { map.remove(it.key) }
@@ -1384,6 +1591,8 @@ object DeezerRecommendationEngine {
                         put("styles", JSONArray(e.styles))
                         put("tagsCheckedAt", e.tagsCheckedAt)
                         put("deezerArtistId", e.deezerArtistId)
+                        put("isSeed", e.isSeed)
+                        put("seedStyleId", e.seedStyleId ?: JSONObject.NULL)
                     }
                 )
             }
