@@ -8,7 +8,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -20,11 +22,24 @@ object DeezerRecommendationEngine {
 
     private const val DEEZER_API = "https://api.deezer.com"
     private const val MB_API = "https://musicbrainz.org/ws/2"
+    private const val YTM_ORIGIN = "https://music.youtube.com"
+    private const val YTM_SEARCH_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+    private const val YTM_CLIENT_ID_WEB_REMIX = "67"
+    private const val WEB_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val WEB_CONSENT_COOKIE = "CONSENT=YES+cb.20210328-17-p0.en+FX+999"
+
     private const val DEEZER_USER_AGENT = "YtmCmdWidget/2.1 (Android)"
-    // MusicBrainz exige un User-Agent avec contact (URL ou email), sinon HTTP 403
+    // Remplace l'URL par celle de ton dépôt GitHub si tu veux personnaliser le contact MusicBrainz
     private const val MB_USER_AGENT = "YtmCmdWidget/2.1 (https://github.com/ytm-cmd-widget)"
 
     private const val HISTORY_FILE = "listening_history.json"
+    private const val YT_ID_CACHE_FILE = "yt_id_cache.json"
+    private const val MAX_YT_ID_CACHE_ENTRIES = 400
+    private const val YT_CONFIG_MAX_AGE_MS = 12L * 60L * 60L * 1000L
+    private const val YT_MISS_RETRY_MS = 30L * 60L * 1000L
+    private const val MAX_HTTP_BYTES = 2_500_000
+
     private const val MAX_HISTORY_ENTRIES = 250
     private const val MAX_POOL_SIZE = 80
     private const val MAX_TRACKS_PER_ARTIST_IN_POOL = 2
@@ -33,6 +48,16 @@ object DeezerRecommendationEngine {
     private const val QUICK_SKIP_MS = 12_000L
     private const val MAX_TICK_GAP_MS = 5L * 60L * 1000L
     private const val MB_RATE_DELAY_MS = 1_100L
+
+    private val YT_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+    private val INNERTUBE_KEY_REGEX = Regex("\"INNERTUBE_API_KEY\"\\s*:\\s*\"([^\"]+)\"")
+    private val INNERTUBE_VERSION_REGEX = Regex("\"INNERTUBE_CLIENT_VERSION\"\\s*:\\s*\"([^\"]+)\"")
+    private val YT_RENDERER_START_REGEX =
+        Regex("\"videoRenderer\"\\s*:\\s*\\{\\s*\"videoId\"\\s*:\\s*\"([A-Za-z0-9_-]{11})\"")
+    private val YT_TITLE_RUN_REGEX =
+        Regex("\"title\"\\s*:\\s*\\{\\s*\"runs\"\\s*:\\s*\\[\\s*\\{\\s*\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
+    private val YT_OWNER_RUN_REGEX =
+        Regex("\"(?:ownerText|longBylineText)\"\\s*:\\s*\\{\\s*\"runs\"\\s*:\\s*\\[\\s*\\{\\s*\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
 
     private data class HistoryEntry(
         val key: String,
@@ -53,6 +78,17 @@ object DeezerRecommendationEngine {
         val score: Double
     )
 
+    private data class InnerTubeConfig(
+        val apiKey: String,
+        val clientVersion: String,
+        val fetchedAtMs: Long
+    )
+
+    private data class YtCandidate(
+        val videoId: String,
+        val score: Int
+    )
+
     private class ActiveSession(
         var normKey: String = "",
         var title: String = "",
@@ -65,7 +101,18 @@ object DeezerRecommendationEngine {
     private val historyMutex = Mutex()
     private val activeSession = ActiveSession()
     private var cachedHistory: MutableMap<String, HistoryEntry>? = null
+
+    private val ytIdLock = Any()
+    private var cachedYtIds: LinkedHashMap<String, String>? = null
+    private val recentYtMisses = HashMap<String, Long>()
+
+    @Volatile
+    private var cachedInnerTubeConfig: InnerTubeConfig? = null
+
+    @Volatile
     private var cachedDeezerGenres: List<Pair<Long, String>>? = null
+
+    @Volatile
     private var lastMbRequestMs: Long = 0L
 
     fun isExternalRecId(videoId: String): Boolean = videoId.startsWith(ID_PREFIX)
@@ -76,6 +123,351 @@ object DeezerRecommendationEngine {
             .digest(raw.toByteArray(Charsets.UTF_8))
         val hex = digest.take(6).joinToString("") { String.format(Locale.ROOT, "%02x", it) }
         return "$ID_PREFIX$hex"
+    }
+
+    fun getCachedYoutubeVideoId(context: Context, trackId: String): String? {
+        if (!isExternalRecId(trackId)) {
+            return trackId.takeIf { YT_VIDEO_ID_REGEX.matches(it) }
+        }
+        val appCtx = context.applicationContext
+        synchronized(ytIdLock) {
+            return loadYtIdCacheLocked(appCtx)[trackId]?.takeIf { YT_VIDEO_ID_REGEX.matches(it) }
+        }
+    }
+
+    fun needsYoutubeIdPrefetch(context: Context, trackId: String): Boolean {
+        if (!isExternalRecId(trackId)) return false
+        val appCtx = context.applicationContext
+        val now = System.currentTimeMillis()
+        synchronized(ytIdLock) {
+            if (loadYtIdCacheLocked(appCtx).containsKey(trackId)) return false
+            val missedAt = recentYtMisses[trackId] ?: return true
+            return now - missedAt > YT_MISS_RETRY_MS
+        }
+    }
+
+    suspend fun resolveYoutubeVideoId(
+        context: Context,
+        track: TrackSuggestion,
+        allowRetryMiss: Boolean = false
+    ): String? = withContext(Dispatchers.IO) {
+        if (!isExternalRecId(track.videoId)) {
+            return@withContext track.videoId.takeIf { YT_VIDEO_ID_REGEX.matches(it) }
+        }
+
+        val appCtx = context.applicationContext
+        val now = System.currentTimeMillis()
+        synchronized(ytIdLock) {
+            val cached = loadYtIdCacheLocked(appCtx)[track.videoId]
+            if (cached != null && YT_VIDEO_ID_REGEX.matches(cached)) return@withContext cached
+            if (!allowRetryMiss) {
+                val missedAt = recentYtMisses[track.videoId]
+                if (missedAt != null && now - missedAt <= YT_MISS_RETRY_MS) {
+                    return@withContext null
+                }
+            }
+        }
+
+        val cleanT = cleanTitle(track.title)
+        val cleanA = cleanArtist(track.artist)
+        val query = "$cleanA $cleanT".trim()
+        if (query.isBlank()) return@withContext null
+
+        // 1. Priorité : recherche interne YouTube Music filtrée sur "Titres"
+        val found = searchYoutubeMusicSongId(query, cleanT, cleanA)
+            // 2. Secours : recherche YouTube web classique (sans clé API)
+            ?: searchYoutubeWebVideoId(query, cleanT, cleanA)
+
+        synchronized(ytIdLock) {
+            if (found != null && YT_VIDEO_ID_REGEX.matches(found)) {
+                val map = loadYtIdCacheLocked(appCtx)
+                map.remove(track.videoId)
+                map[track.videoId] = found
+                while (map.size > MAX_YT_ID_CACHE_ENTRIES) {
+                    val oldestKey = map.entries.firstOrNull()?.key ?: break
+                    map.remove(oldestKey)
+                }
+                recentYtMisses.remove(track.videoId)
+                saveYtIdCacheLocked(appCtx, map)
+            } else {
+                recentYtMisses[track.videoId] = System.currentTimeMillis()
+            }
+        }
+        found
+    }
+
+    private fun fetchInnerTubeConfig(): InnerTubeConfig? {
+        val now = System.currentTimeMillis()
+        val existing = cachedInnerTubeConfig
+        if (existing != null && now - existing.fetchedAtMs < YT_CONFIG_MAX_AGE_MS) {
+            return existing
+        }
+
+        val html = httpGet(
+            urlString = "$YTM_ORIGIN/",
+            userAgent = WEB_USER_AGENT,
+            timeoutMs = 2500,
+            extraHeaders = mapOf(
+                "Cookie" to WEB_CONSENT_COOKIE,
+                "Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.8",
+                "Accept" to "text/html,application/xhtml+xml"
+            )
+        ) ?: return existing
+
+        val apiKey = INNERTUBE_KEY_REGEX.find(html)?.groupValues?.getOrNull(1)
+        val clientVersion = INNERTUBE_VERSION_REGEX.find(html)?.groupValues?.getOrNull(1)
+        if (apiKey.isNullOrBlank() || clientVersion.isNullOrBlank()) {
+            return existing
+        }
+
+        return InnerTubeConfig(apiKey = apiKey, clientVersion = clientVersion, fetchedAtMs = now)
+            .also { cachedInnerTubeConfig = it }
+    }
+
+    private fun searchYoutubeMusicSongId(
+        query: String,
+        wantTitle: String,
+        wantArtist: String
+    ): String? {
+        val config = fetchInnerTubeConfig() ?: return null
+        val payload = JSONObject().apply {
+            put(
+                "context",
+                JSONObject().apply {
+                    put(
+                        "client",
+                        JSONObject().apply {
+                            put("clientName", "WEB_REMIX")
+                            put("clientVersion", config.clientVersion)
+                            put("hl", "fr")
+                            put("gl", "FR")
+                        }
+                    )
+                }
+            )
+            put("query", query)
+            put("params", YTM_SEARCH_SONGS_PARAMS)
+        }
+
+        val body = httpPostJson(
+            urlString = "$YTM_ORIGIN/youtubei/v1/search?key=${enc(config.apiKey)}&prettyPrint=false",
+            jsonBody = payload.toString(),
+            timeoutMs = 2500,
+            extraHeaders = mapOf(
+                "User-Agent" to WEB_USER_AGENT,
+                "Origin" to YTM_ORIGIN,
+                "Referer" to "$YTM_ORIGIN/",
+                "X-Goog-Api-Key" to config.apiKey,
+                "X-YouTube-Client-Name" to YTM_CLIENT_ID_WEB_REMIX,
+                "X-YouTube-Client-Version" to config.clientVersion,
+                "Cookie" to WEB_CONSENT_COOKIE,
+                "Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.8"
+            )
+        ) ?: return null
+
+        return try {
+            val root = JSONObject(body)
+            var best: YtCandidate? = null
+            val seen = HashSet<String>()
+
+            fun visit(node: Any?, depth: Int) {
+                if (node == null || depth > 24 || seen.size >= 15) return
+                when (node) {
+                    is JSONObject -> {
+                        val renderer = node.optJSONObject("musicResponsiveListItemRenderer")
+                        if (renderer != null) {
+                            val cand = parseMusicListItem(renderer, wantTitle, wantArtist)
+                            if (cand != null && seen.add(cand.videoId)) {
+                                val currentBest = best
+                                if (currentBest == null || cand.score > currentBest.score) {
+                                    best = cand
+                                }
+                            }
+                            return
+                        }
+                        val keys = node.keys()
+                        while (keys.hasNext()) {
+                            visit(node.opt(keys.next()), depth + 1)
+                        }
+                    }
+                    is JSONArray -> {
+                        for (i in 0 until node.length()) {
+                            visit(node.opt(i), depth + 1)
+                        }
+                    }
+                }
+            }
+
+            visit(root, 0)
+            best?.takeIf { it.score >= 5 }?.videoId
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseMusicListItem(
+        renderer: JSONObject,
+        wantTitle: String,
+        wantArtist: String
+    ): YtCandidate? {
+        val flexColumns = renderer.optJSONArray("flexColumns")
+        val titleColRuns = flexColumns
+            ?.optJSONObject(0)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs")
+        val subtitleColRuns = flexColumns
+            ?.optJSONObject(1)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs")
+
+        val title = joinRunsText(titleColRuns)
+        val subtitle = joinRunsText(subtitleColRuns)
+
+        val videoId = renderer.optJSONObject("playlistItemData")?.optString("videoId")
+            ?.takeIf { YT_VIDEO_ID_REGEX.matches(it) }
+            ?: renderer.optJSONObject("overlay")
+                ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+                ?.optJSONObject("content")
+                ?.optJSONObject("musicPlayButtonRenderer")
+                ?.optJSONObject("playNavigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+                ?.takeIf { YT_VIDEO_ID_REGEX.matches(it) }
+            ?: titleColRuns
+                ?.optJSONObject(0)
+                ?.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+                ?.takeIf { YT_VIDEO_ID_REGEX.matches(it) }
+            ?: return null
+
+        val score = scoreYoutubeCandidate(wantTitle, wantArtist, title, subtitle)
+        if (score <= 0) return null
+        return YtCandidate(videoId = videoId, score = score)
+    }
+
+    private fun joinRunsText(runs: JSONArray?): String {
+        if (runs == null) return ""
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            val txt = runs.optJSONObject(i)?.optString("text").orEmpty()
+            if (txt.isNotEmpty()) sb.append(txt)
+        }
+        return sb.toString()
+    }
+
+    private fun searchYoutubeWebVideoId(
+        query: String,
+        wantTitle: String,
+        wantArtist: String
+    ): String? {
+        val html = httpGet(
+            urlString = "https://www.youtube.com/results?search_query=${enc(query)}",
+            userAgent = WEB_USER_AGENT,
+            timeoutMs = 2500,
+            extraHeaders = mapOf(
+                "Cookie" to WEB_CONSENT_COOKIE,
+                "Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.8",
+                "Accept" to "text/html,application/xhtml+xml"
+            )
+        ) ?: return null
+
+        val matches = YT_RENDERER_START_REGEX.findAll(html).take(12).toList()
+        if (matches.isEmpty()) return null
+
+        var best: YtCandidate? = null
+        for (i in matches.indices) {
+            val m = matches[i]
+            val videoId = m.groupValues[1]
+            val end = if (i + 1 < matches.size) {
+                minOf(matches[i + 1].range.first, m.range.last + 4000)
+            } else {
+                minOf(html.length, m.range.last + 4000)
+            }
+            val chunk = html.substring(m.range.last + 1, end)
+            val rawTitle = YT_TITLE_RUN_REGEX.find(chunk)?.groupValues?.getOrNull(1) ?: continue
+            val rawOwner = YT_OWNER_RUN_REGEX.find(chunk)?.groupValues?.getOrNull(1).orEmpty()
+            val title = decodeJsonString(rawTitle)
+            val owner = decodeJsonString(rawOwner)
+            val score = scoreYoutubeCandidate(wantTitle, wantArtist, title, owner)
+            val currentBest = best
+            if (score > 0 && (currentBest == null || score > currentBest.score)) {
+                best = YtCandidate(videoId = videoId, score = score)
+            }
+        }
+        return best?.takeIf { it.score >= 5 }?.videoId
+    }
+
+    private fun decodeJsonString(raw: String): String {
+        return try {
+            JSONObject("{\"s\":\"$raw\"}").optString("s", raw)
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
+    private fun scoreYoutubeCandidate(
+        wantTitle: String,
+        wantArtist: String,
+        candTitle: String,
+        candMeta: String
+    ): Int {
+        val wt = normalizeForYtMatch(wantTitle)
+        val gt = normalizeForYtMatch(candTitle)
+        val wa = normalizeSimple(wantArtist)
+        val gm = normalizeSimple(candMeta)
+        if (wt.isBlank() || gt.isBlank()) return 0
+
+        val wtTokens = wt.split(" ").filter { it.length >= 2 }
+        val gtTokens = gt.split(" ").filter { it.length >= 2 }.toSet()
+
+        val titleScore = when {
+            gt == wt -> 6
+            gt.contains(wt) || wt.contains(gt) -> 4
+            wtTokens.isNotEmpty() && wtTokens.count { it in gtTokens } * 2 >= wtTokens.size -> 3
+            else -> 0
+        }
+        if (titleScore == 0) return 0
+
+        val artistScore = if (wa.isNotBlank()) {
+            val waTokens = wa.split(" ").filter { it.length >= 2 }
+            val gmTokens = gm.split(" ").toSet()
+            when {
+                gm.contains(wa) || gt.contains(wa) -> 4
+                waTokens.isNotEmpty() && waTokens.count { it in gmTokens || it in gtTokens } * 2 >= waTokens.size -> 2
+                else -> 0
+            }
+        } else 0
+
+        val gtLower = candTitle.lowercase(Locale.ROOT)
+        val wtLower = wantTitle.lowercase(Locale.ROOT)
+        var penalty = 0
+        val avoidKeywords = listOf(
+            "karaoke", "instrumental", "cover", "reaction",
+            "slowed", "sped up", "8d audio", "nightcore", "live at"
+        )
+        for (bad in avoidKeywords) {
+            if (gtLower.contains(bad) && !wtLower.contains(bad)) {
+                penalty += 4
+            }
+        }
+
+        val bonus = if (
+            gtLower.contains("official audio") ||
+            gtLower.contains("audio officiel") ||
+            candMeta.lowercase(Locale.ROOT).contains("topic")
+        ) 1 else 0
+
+        return titleScore + artistScore + bonus - penalty
+    }
+
+    private fun normalizeForYtMatch(raw: String): String {
+        val noFeat = raw
+            .replace(Regex("\\s*[\\[(](?:feat|ft)\\.?[^\\])]*[\\])]", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+(?:feat|ft)\\.?\\s+.*$", RegexOption.IGNORE_CASE), "")
+        return normalizeSimple(noFeat)
     }
 
     fun normalizeSimple(text: String): String {
@@ -95,7 +487,7 @@ object DeezerRecommendationEngine {
     private fun cleanTitle(raw: String): String {
         return raw
             .replace(Regex("\\s*\\((?:official|clip|video|audio|lyrics|hd|4k)[^)]*\\)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s*\\[(?:official|clip|video|audio|lyrics|hd|4k)[^]]*]", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*\\[(?:official|clip|video|audio|lyrics|hd|4k)[^\\]]*\\]", RegexOption.IGNORE_CASE), "")
             .trim()
     }
 
@@ -109,9 +501,6 @@ object DeezerRecommendationEngine {
             norm == "unknown artist"
     }
 
-    // ====================================================
-    // 1. SUIVI D'HISTORIQUE LOCAL (Écoutes / Skips / Likes)
-    // ====================================================
     suspend fun onPlaybackObserved(
         context: Context,
         rawTitle: String,
@@ -255,9 +644,6 @@ object DeezerRecommendationEngine {
         }
     }
 
-    // ====================================================
-    // 2. GÉNÉRATION DU POOL VIA DEEZER + MUSICBRAINZ
-    // ====================================================
     suspend fun buildPoolForStyle(
         context: Context,
         style: String,
@@ -266,7 +652,6 @@ object DeezerRecommendationEngine {
         val ctx = context.applicationContext
         val wantedStyle = styleKey(style)
 
-        // Classe jusqu'à 3 artistes récents de ton historique via MusicBrainz (1 req/s)
         tagPendingHistoryArtists(ctx, isCancelled)
         if (isCancelled()) return@withContext emptyList()
 
@@ -280,7 +665,6 @@ object DeezerRecommendationEngine {
             .map { it.key }
             .toSet()
 
-        // Sélectionne jusqu'à 3 artistes graines variés dans le style demandé
         val seeds = historySnapshot
             .filter { !it.disliked && it.styles.any { s -> styleKey(s) == wantedStyle } }
             .sortedByDescending { entry ->
@@ -316,13 +700,11 @@ object DeezerRecommendationEngine {
             }
         }
 
-        // A. Depuis tes graines : radio d'artiste + artistes similaires -> top titres
         for (seed in seeds) {
             if (isCancelled()) return@withContext emptyList()
             val dzArtistId = resolveAndCacheDeezerArtistId(ctx, seed)
             if (dzArtistId <= 0L) continue
 
-            // 1. Radio de l'artiste (mélange direct de titres proches sur Deezer)
             fetchDeezerArtistRadio(dzArtistId, limit = 25).forEach { (t, a) ->
                 val bonus = if (normalizeSimple(a) in seedArtists) 0.1 else 0.85
                 addCandidate(t, a, bonus)
@@ -330,7 +712,6 @@ object DeezerRecommendationEngine {
 
             if (isCancelled()) return@withContext emptyList()
 
-            // 2. Artistes similaires -> leurs meilleurs titres
             val related = fetchDeezerRelatedArtists(dzArtistId, limit = 12)
                 .filter { normalizeSimple(it.second) !in seedArtists }
                 .shuffled()
@@ -344,7 +725,6 @@ object DeezerRecommendationEngine {
             }
         }
 
-        // B. Complément ou démarrage à froid via playlists publiques Deezer
         if (candidatesById.size < 32) {
             val queries = playlistQueriesForStyle(wantedStyle).shuffled().take(2)
             for (query in queries) {
@@ -360,7 +740,6 @@ object DeezerRecommendationEngine {
             }
         }
 
-        // C. Dernier filet : artistes par genre Deezer -> top titres
         if (candidatesById.size < 24) {
             val genreId = resolveDeezerGenreId(wantedStyle)
             if (genreId > 0L) {
@@ -376,7 +755,6 @@ object DeezerRecommendationEngine {
 
         if (candidatesById.isEmpty()) return@withContext emptyList()
 
-        // Limite à 2 titres par artiste dans le pool pour garantir une vraie variété
         val artistCounts = HashMap<String, Int>()
         candidatesById.values
             .sortedByDescending { it.score + (Math.random() * 0.30) }
@@ -394,9 +772,6 @@ object DeezerRecommendationEngine {
             .map { it.track }
     }
 
-    // ====================================================
-    // 3. SÉLECTION DIVERSIFIÉE (1 titre max par artiste)
-    // ====================================================
     fun selectDiverseSuggestions(
         pool: List<TrackSuggestion>,
         likedKeys: Set<String>,
@@ -424,7 +799,6 @@ object DeezerRecommendationEngine {
         val usedArtists = mutableSetOf<String>()
         val usedIds = mutableSetOf<String>()
 
-        // Passe 1 : strictement 1 titre par artiste
         for (track in ordered) {
             if (picked.size >= count) break
             val aKey = normalizeSimple(track.artist)
@@ -435,7 +809,6 @@ object DeezerRecommendationEngine {
             }
         }
 
-        // Passe 2 : complète uniquement si le pool compte moins de 4 artistes distincts
         if (picked.size < count) {
             for (track in ordered) {
                 if (picked.size >= count) break
@@ -448,9 +821,6 @@ object DeezerRecommendationEngine {
         return picked
     }
 
-    // ====================================================
-    // 4. CLASSIFICATION DES ARTISTES VIA MUSICBRAINZ
-    // ====================================================
     private suspend fun tagPendingHistoryArtists(
         context: Context,
         isCancelled: () -> Boolean
@@ -469,13 +839,10 @@ object DeezerRecommendationEngine {
         val resolved = HashMap<String, List<String>>()
         for (artist in artistsToCheck) {
             if (isCancelled()) return
-            val info = fetchMusicBrainzArtistTags(artist)
-            if (info != null) {
-                resolved[normalizeSimple(artist)] = mapTagsAndCountryToStyles(info.first, info.second)
-            } else {
-                resolved[normalizeSimple(artist)] = emptyList()
-            }
+            val info = fetchMusicBrainzArtistTags(artist) ?: continue
+            resolved[normalizeSimple(artist)] = mapTagsAndCountryToStyles(info.first, info.second)
         }
+        if (resolved.isEmpty()) return
 
         historyMutex.withLock {
             val map = loadHistoryLocked(context)
@@ -613,7 +980,6 @@ object DeezerRecommendationEngine {
                 tag.contains("chanson") || tag.contains("francophone") || tag.contains("variete") ||
                 tag.contains("rap fr")
             ) {
-                // Évite que "french touch" ou "french metal" fasse basculer l'artiste uniquement en FR
                 if (!tag.contains("touch") && !tag.contains("metal") && !tag.contains("house")) {
                     scores["fr"] = scores.getValue("fr") + w
                 }
@@ -626,7 +992,6 @@ object DeezerRecommendationEngine {
             }
         }
 
-        // Un artiste de France orienté pop/chanson/rap nourrit FR sans détourner Gojira ou Daft Punk
         val dominantNonFr = listOf("metal", "jazz", "electro", "rock").maxOf { scores.getValue(it) }
         if (country.equals("FR", ignoreCase = true) && (hasPopOrChansonCue || dominantNonFr == 0)) {
             scores["fr"] = scores.getValue("fr") + 12
@@ -651,9 +1016,6 @@ object DeezerRecommendationEngine {
         else -> listOf(wantedStyle)
     }
 
-    // ====================================================
-    // 5. APPELS HTTP DEEZER (public, sans clé API)
-    // ====================================================
     private suspend fun resolveAndCacheDeezerArtistId(context: Context, seed: HistoryEntry): Long {
         if (seed.deezerArtistId > 0L) return seed.deezerArtistId
 
@@ -836,17 +1198,40 @@ object DeezerRecommendationEngine {
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 
-    private fun httpGet(urlString: String, userAgent: String): String? {
+    private fun readStreamWithLimit(input: InputStream, maxBytes: Int): String {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (total < maxBytes) {
+            val remaining = maxBytes - total
+            val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read == -1) break
+            out.write(buffer, 0, read)
+            total += read
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun httpGet(
+        urlString: String,
+        userAgent: String,
+        timeoutMs: Int = 5000,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): String? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 5000
-                readTimeout = 5000
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
                 setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept", "application/json")
+                if (!extraHeaders.containsKey("Accept")) {
+                    setRequestProperty("Accept", "application/json")
+                }
+                extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                conn.inputStream.bufferedReader().use { it.readText() }
+                conn.inputStream.use { readStreamWithLimit(it, MAX_HTTP_BYTES) }
             } else null
         } catch (_: Exception) {
             null
@@ -855,95 +1240,15 @@ object DeezerRecommendationEngine {
         }
     }
 
-    // ====================================================
-    // 6. PERSISTANCE DISQUE DE L'HISTORIQUE (filesDir)
-    // ====================================================
-    private fun historyFile(context: Context): File = File(context.filesDir, HISTORY_FILE)
-
-    private fun loadHistoryLocked(context: Context): MutableMap<String, HistoryEntry> {
-        cachedHistory?.let { return it }
-        val result = LinkedHashMap<String, HistoryEntry>()
-        try {
-            val file = historyFile(context)
-            if (file.exists()) {
-                val arr = JSONArray(file.readText())
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val key = obj.optString("key")
-                    val title = obj.optString("title")
-                    val artist = obj.optString("artist")
-                    if (key.isBlank() || title.isBlank() || artist.isBlank()) continue
-                    val stylesArr = obj.optJSONArray("styles")
-                    val styles = if (stylesArr != null) {
-                        buildList {
-                            for (j in 0 until stylesArr.length()) {
-                                val s = stylesArr.optString(j)
-                                if (s.isNotBlank()) add(s)
-                            }
-                        }
-                    } else emptyList()
-
-                    result[key] = HistoryEntry(
-                        key = key,
-                        title = title,
-                        artist = artist,
-                        playCount = obj.optInt("playCount", 0),
-                        skipCount = obj.optInt("skipCount", 0),
-                        liked = obj.optBoolean("liked", false),
-                        disliked = obj.optBoolean("disliked", false),
-                        lastPlayedAt = obj.optLong("lastPlayedAt", 0L),
-                        styles = styles,
-                        tagsCheckedAt = obj.optLong("tagsCheckedAt", 0L),
-                        deezerArtistId = obj.optLong("deezerArtistId", 0L)
-                    )
-                }
-            }
-        } catch (_: Exception) { }
-        cachedHistory = result
-        return result
-    }
-
-    private fun pruneHistoryLocked(map: MutableMap<String, HistoryEntry>) {
-        if (map.size <= MAX_HISTORY_ENTRIES) return
-        val toRemove = map.values
-            .filter { !it.liked && !it.disliked }
-            .sortedBy { it.lastPlayedAt }
-            .take(map.size - MAX_HISTORY_ENTRIES)
-        toRemove.forEach { map.remove(it.key) }
-    }
-
-    private fun saveHistoryLocked(context: Context, map: MutableMap<String, HistoryEntry>) {
-        var tempFile: File? = null
-        try {
-            val arr = JSONArray()
-            map.values.forEach { e ->
-                arr.put(
-                    JSONObject().apply {
-                        put("key", e.key)
-                        put("title", e.title)
-                        put("artist", e.artist)
-                        put("playCount", e.playCount)
-                        put("skipCount", e.skipCount)
-                        put("liked", e.liked)
-                        put("disliked", e.disliked)
-                        put("lastPlayedAt", e.lastPlayedAt)
-                        put("styles", JSONArray(e.styles))
-                        put("tagsCheckedAt", e.tagsCheckedAt)
-                        put("deezerArtistId", e.deezerArtistId)
-                    }
-                )
-            }
-            val target = historyFile(context)
-            tempFile = File.createTempFile("ytm_hist_", ".tmp", context.filesDir)
-            tempFile.writeText(arr.toString())
-            if (!tempFile.renameTo(target)) {
-                tempFile.copyTo(target, overwrite = true)
-            }
-        } catch (_: Exception) {
-        } finally {
-            try {
-                if (tempFile != null && tempFile.exists()) tempFile.delete()
-            } catch (_: Exception) { }
-        }
-    }
-}
+    private fun httpPostJson(
+        urlString: String,
+        jsonBody: String,
+        timeoutMs: Int = 2500,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput
