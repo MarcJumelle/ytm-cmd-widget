@@ -864,6 +864,16 @@ class PlaySlotAction : ActionCallback {
             return
         }
 
+        // Remplace tout de suite la suggestion lancée dans le bloc du bas
+        val replaceResult = MusicRepository.replaceSlotWithNewTrack(context, index, track.videoId)
+        if (replaceResult != null) {
+            val (style, needsArt) = replaceResult
+            YtmGlanceWidget().updateAll(context)
+            if (needsArt) {
+                SuggestionsWorker.enqueue(context, style = style, forceNetwork = false)
+            }
+        }
+
         var started = false
         var elapsed = 0L
         while (elapsed < 2500L) {
@@ -895,3 +905,4 @@ class PlaySlotAction : ActionCallback {
         YtmGlanceWidget().updateAll(context)
     }
 }
+
