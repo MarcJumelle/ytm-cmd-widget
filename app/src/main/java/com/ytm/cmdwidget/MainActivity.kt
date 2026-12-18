@@ -1,18 +1,28 @@
 package com.ytm.cmdwidget
 
-import androidx.lifecycle.lifecycleScope
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -20,33 +30,72 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
 import androidx.glance.appwidget.updateAll
-import kotlinx.coroutines.CoroutineScope
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+
+    private var hasListenerPermission by mutableStateOf(false)
+    private var statusMessage by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        refreshPermissionState()
+
         setContent {
             SetupScreen(
+                hasListenerPermission = hasListenerPermission,
+                statusMessage = statusMessage,
                 onOpenPermissions = {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 },
-               onForceSync = {
-    MusicListenerService.syncWithActiveMediaSession(this)
-    lifecycleScope.launch(Dispatchers.IO) {
-        YtmGlanceWidget().updateAll(this@MainActivity)
-    }
-}
+                onForceSync = {
+                    if (!hasListenerPermission) {
+                        statusMessage = "Active d'abord l'accès aux notifications."
+                        return@SetupScreen
+                    }
+                    statusMessage = "Synchronisation en cours..."
+                    lifecycleScope.launch {
+                        val style = withContext(Dispatchers.IO) {
+                            MusicListenerService.syncWithActiveMediaSessionSuspend(this@MainActivity)
+                            MusicRepository.getActiveStyle(this@MainActivity)
+                        }
+                        SuggestionsWorker.enqueue(this@MainActivity, style = style, forceNetwork = false)
+                        YtmGlanceWidget().updateAll(this@MainActivity)
+                        statusMessage = "Widget synchronisé ($style)."
+                    }
+                }
             )
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissionState()
+    }
+
+    private fun refreshPermissionState() {
+        hasListenerPermission = NotificationManagerCompat
+            .getEnabledListenerPackages(this)
+            .contains(packageName)
     }
 }
 
 @Composable
-fun SetupScreen(onOpenPermissions: () -> Unit, onForceSync: () -> Unit) {
+fun SetupScreen(
+    hasListenerPermission: Boolean,
+    statusMessage: String?,
+    onOpenPermissions: () -> Unit,
+    onForceSync: () -> Unit
+) {
     val cmdGreen = Color(0xFF38B05A)
+    val muted = Color(0xFF8A8A8A)
+    val statusColor = if (hasListenerPermission) cmdGreen else Color(0xFFE06C75)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -56,19 +105,36 @@ fun SetupScreen(onOpenPermissions: () -> Unit, onForceSync: () -> Unit) {
         horizontalAlignment = Alignment.Start
     ) {
         Text(
-            text = "> YTM_CMD // MVP3",
+            text = "> YTM_CMD // V2.0",
             color = cmdGreen,
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
         )
         Spacer(modifier = Modifier.height(12.dp))
+
+        Box(
+            modifier = Modifier
+                .background(Color(0xFF141414), RoundedCornerShape(8.dp))
+                .border(1.dp, statusColor, RoundedCornerShape(8.dp))
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = if (hasListenerPermission) "● ACCÈS NOTIFICATIONS : ACTIF" else "● ACCÈS NOTIFICATIONS : INACTIF",
+                color = statusColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
         Text(
-            text = "1. Autorise l'accès aux notifications pour capter YouTube Music en direct.\n2. Ajoute le widget 'YTM CMD Widget' sur ton écran d'accueil.",
+            text = "1. Autorise l'accès aux notifications pour capter YouTube Music en direct.\n2. Place « YTM CMD Widget » sur l'écran d'accueil.\n3. Redimensionne en 4×2 (compact) ou 4×3 (complet avec pochettes).",
             color = Color(0xFFCCCCCC),
             fontSize = 14.sp,
             fontFamily = FontFamily.Monospace,
-            lineHeight = 20.sp
+            lineHeight = 21.sp
         )
         Spacer(modifier = Modifier.height(24.dp))
         Button(
@@ -78,7 +144,7 @@ fun SetupScreen(onOpenPermissions: () -> Unit, onForceSync: () -> Unit) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "AUTORISER ACCÈS NOTIFICATIONS",
+                text = if (hasListenerPermission) "GÉRER ACCÈS NOTIFICATIONS" else "AUTORISER ACCÈS NOTIFICATIONS",
                 color = Color.Black,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace
@@ -94,6 +160,16 @@ fun SetupScreen(onOpenPermissions: () -> Unit, onForceSync: () -> Unit) {
             Text(
                 text = "SYNCHRONISER LE WIDGET",
                 color = cmdGreen,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = "> $statusMessage",
+                color = muted,
+                fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace
             )
         }
