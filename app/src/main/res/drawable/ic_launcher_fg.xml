@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Cadre minimaliste CMD -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,30 L74,30 Q78,30 78,34 L78,74 Q78,78 74,78 L34,78 Q30,78 30,74 L30,34 Q30,30 34,30 Z"
+        android:strokeColor="#FF2E2E2E"
+        android:strokeWidth="2.5" />
+
+    <!-- Triangle Play matriciel en vert terminal -->
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M43,39 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M43,49 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M43,59 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M43,69 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M53,44 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M53,54 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M53,64 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M63,49 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FF38B05A"
+        android:pathData="M63,59 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+    <path
+        android:fillColor="#FFF5F5F5"
+        android:pathData="M71,54 m-3,0 a3,3 0,1 0,6 0 a3,3 0,1 0,-6 0" />
+</vector>
