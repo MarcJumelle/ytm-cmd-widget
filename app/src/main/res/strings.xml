@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YTM CMD Widget</string>
+    <string name="widget_description">Lecteur YouTube Music style Nothing OS / CMD avec styles rapides et suggestions (4x2 compact ou 4x3 complet).</string>
+    <string name="preview_style">● METAL</string>
+    <string name="preview_title">MASTER OF PUPPETS</string>
+    <string name="preview_artist">Metallica</string>
+</resources>
