@@ -58,6 +58,7 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import kotlinx.coroutines.delay
 import java.net.URLEncoder
+import java.util.Locale
 
 class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = YtmGlanceWidget()
@@ -74,6 +75,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val initialState = MusicRepository.loadWidgetUiState(context)
+        val initialConfig = WidgetConfigStore.get(context)
 
         val needsBackgroundPrep = initialState.suggestions.any { (track, bmp) ->
             bmp == null || DeezerRecommendationEngine.needsYoutubeIdPrefetch(context, track.videoId)
@@ -85,14 +87,20 @@ class YtmGlanceWidget : GlanceAppWidget() {
         provideContent {
             val state by MusicRepository.observeWidgetUiState(context)
                 .collectAsState(initial = initialState)
+            val config by WidgetConfigStore.observe(context)
+                .collectAsState(initial = initialConfig)
             val isCompact = LocalSize.current.height < 195.dp
 
-            WidgetRoot(state = state, isCompact = isCompact)
+            WidgetRoot(state = state, config = config, isCompact = isCompact)
         }
     }
 
     @Composable
-    private fun WidgetRoot(state: WidgetUiState, isCompact: Boolean) {
+    private fun WidgetRoot(
+        state: WidgetUiState,
+        config: WidgetConfig,
+        isCompact: Boolean
+    ) {
         val cmdGreen = Color(0xFF38B05A)
         val cmdGreenText = Color(0xFF46C96B)
         val textPrimary = Color(0xFFF5F5F5)
@@ -104,6 +112,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
         if (isCompact) {
             CompactWidgetLayout(
                 state = state,
+                config = config,
                 cmdGreen = cmdGreen,
                 cmdGreenText = cmdGreenText,
                 textPrimary = textPrimary,
@@ -115,6 +124,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
         } else {
             ExpandedWidgetLayout(
                 state = state,
+                config = config,
                 cmdGreen = cmdGreen,
                 cmdGreenText = cmdGreenText,
                 textPrimary = textPrimary,
@@ -130,7 +140,8 @@ class YtmGlanceWidget : GlanceAppWidget() {
     private fun DotMatrixTitleImage(
         title: String,
         maxWidthDp: Float,
-        textColor: Color
+        textColor: Color,
+        preserveAccents: Boolean
     ) {
         val context = LocalContext.current
         val density = context.resources.displayMetrics.density
@@ -138,7 +149,8 @@ class YtmGlanceWidget : GlanceAppWidget() {
             context = context,
             rawText = title,
             maxWidthDp = maxWidthDp.coerceAtLeast(80f),
-            textColor = textColor.toArgb()
+            textColor = textColor.toArgb(),
+            preserveAccents = preserveAccents
         )
         Image(
             provider = ImageProvider(titleBmp),
@@ -153,6 +165,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun CompactWidgetLayout(
         state: WidgetUiState,
+        config: WidgetConfig,
         cmdGreen: Color,
         cmdGreenText: Color,
         textPrimary: Color,
@@ -199,7 +212,8 @@ class YtmGlanceWidget : GlanceAppWidget() {
                             DotMatrixTitleImage(
                                 title = state.playback.title,
                                 maxWidthDp = widgetSize.width.value - 96f,
-                                textColor = textPrimary
+                                textColor = textPrimary,
+                                preserveAccents = config.preserveDotAccents
                             )
                             Text(
                                 text = state.playback.artist,
@@ -251,7 +265,14 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 }
 
                 Spacer(modifier = GlanceModifier.height(6.dp))
-                StyleChipsRow(state.activeStyle, cmdGreen, pillColor, textMuted, chipHeightDp = 30)
+                StyleChipsRow(
+                    activeStyle = state.activeStyle,
+                    styles = config.enabledStyles(),
+                    cmdGreen = cmdGreen,
+                    pillColor = pillColor,
+                    textMuted = textMuted,
+                    chipHeightDp = 30
+                )
             }
         }
     }
@@ -259,6 +280,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun ExpandedWidgetLayout(
         state: WidgetUiState,
+        config: WidgetConfig,
         cmdGreen: Color,
         cmdGreenText: Color,
         textPrimary: Color,
@@ -271,6 +293,8 @@ class YtmGlanceWidget : GlanceAppWidget() {
         val maxFromWidth = (widgetSize.width.value - 38f) / 4f
         val maxFromHeight = widgetSize.height.value - 234f
         val coverSizeDp = minOf(maxFromWidth, maxFromHeight).coerceIn(46f, 86f).dp
+        val badgeLabel = config.findStyle(state.activeStyle)?.badgeLabel?.uppercase(Locale.FRENCH)
+            ?: state.activeStyle.uppercase(Locale.FRENCH)
 
         Column(
             modifier = GlanceModifier
@@ -308,7 +332,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                             ) {
                                 val badgeSuffix = if (state.isRefreshing) " ..." else ""
                                 Text(
-                                    text = "● ${state.activeStyle.uppercase()}$badgeSuffix",
+                                    text = "● $badgeLabel$badgeSuffix",
                                     maxLines = 1,
                                     style = TextStyle(
                                         color = ColorProvider(cmdGreenText),
@@ -358,7 +382,8 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 DotMatrixTitleImage(
                                     title = state.playback.title,
                                     maxWidthDp = widgetSize.width.value - 108f,
-                                    textColor = textPrimary
+                                    textColor = textPrimary,
+                                    preserveAccents = config.preserveDotAccents
                                 )
 
                                 Text(
@@ -432,7 +457,14 @@ class YtmGlanceWidget : GlanceAppWidget() {
                         .cornerRadius(21.dp)
                         .padding(horizontal = 9.dp, vertical = 8.dp)
                 ) {
-                    StyleChipsRow(state.activeStyle, cmdGreen, pillColor, textMuted, chipHeightDp = 32)
+                    StyleChipsRow(
+                        activeStyle = state.activeStyle,
+                        styles = config.enabledStyles(),
+                        cmdGreen = cmdGreen,
+                        pillColor = pillColor,
+                        textMuted = textMuted,
+                        chipHeightDp = 32
+                    )
 
                     Spacer(modifier = GlanceModifier.height(7.dp))
 
@@ -591,6 +623,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun StyleChipsRow(
         activeStyle: String,
+        styles: List<StyleConfig>,
         cmdGreen: Color,
         pillColor: Color,
         textMuted: Color,
@@ -600,7 +633,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
             modifier = GlanceModifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TrackConstants.STYLES.forEachIndexed { idx, style ->
+            styles.forEachIndexed { idx, style ->
                 if (idx > 0) Spacer(modifier = GlanceModifier.width(4.dp))
                 val selected = activeStyle == style.id
                 Box(
