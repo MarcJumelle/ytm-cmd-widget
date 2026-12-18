@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -20,6 +21,7 @@ import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.Image
 import androidx.glance.ImageProvider
+import androidx.glance.LocalContext
 import androidx.glance.LocalSize
 import androidx.glance.action.Action
 import androidx.glance.action.ActionParameters
@@ -48,7 +50,6 @@ import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
 import androidx.glance.layout.wrapContentHeight
-import androidx.glance.layout.wrapContentWidth
 import androidx.glance.text.FontFamily
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
@@ -126,6 +127,30 @@ class YtmGlanceWidget : GlanceAppWidget() {
     }
 
     @Composable
+    private fun DotMatrixTitleImage(
+        title: String,
+        maxWidthDp: Float,
+        textColor: Color
+    ) {
+        val context = LocalContext.current
+        val density = context.resources.displayMetrics.density
+        val titleBmp = DotMatrixRenderer.renderTitleBitmap(
+            context = context,
+            rawText = title,
+            maxWidthDp = maxWidthDp.coerceAtLeast(80f),
+            textColor = textColor.toArgb()
+        )
+        Image(
+            provider = ImageProvider(titleBmp),
+            contentDescription = title,
+            contentScale = ContentScale.Fit,
+            modifier = GlanceModifier
+                .width((titleBmp.width / density).dp)
+                .height((titleBmp.height / density).dp)
+        )
+    }
+
+    @Composable
     private fun CompactWidgetLayout(
         state: WidgetUiState,
         cmdGreen: Color,
@@ -136,6 +161,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
         pillColor: Color,
         borderColor: Color
     ) {
+        val widgetSize = LocalSize.current
         Box(
             modifier = GlanceModifier
                 .fillMaxWidth()
@@ -170,13 +196,10 @@ class YtmGlanceWidget : GlanceAppWidget() {
                             modifier = GlanceModifier.defaultWeight(),
                             horizontalAlignment = Alignment.Start
                         ) {
-                            Image(
-                                provider = ImageProvider(state.dotTitleBitmap),
-                                contentDescription = state.playback.title,
-                                contentScale = ContentScale.Fit,
-                                modifier = GlanceModifier
-                                    .wrapContentWidth()
-                                    .height(17.dp)
+                            DotMatrixTitleImage(
+                                title = state.playback.title,
+                                maxWidthDp = widgetSize.width.value - 96f,
+                                textColor = textPrimary
                             )
                             Text(
                                 text = state.playback.artist,
@@ -249,7 +272,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
         val maxFromHeight = widgetSize.height.value - 234f
         val coverSizeDp = minOf(maxFromWidth, maxFromHeight).coerceIn(46f, 86f).dp
 
-
         Column(
             modifier = GlanceModifier
                 .fillMaxWidth()
@@ -316,24 +338,9 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
                         Spacer(modifier = GlanceModifier.height(6.dp))
 
-                    Row(
-                        modifier = GlanceModifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        for (index in 0 until TrackConstants.SLOTS_COUNT) {
-                            if (index > 0) Spacer(modifier = GlanceModifier.width(5.dp))
-                            CoverSlot(
-                                item = state.suggestions.getOrNull(index),
-                                slotIndex = index,
-                                coverSizeDp = coverSizeDp,
-                                pillColor = pillColor,
-                                cmdGreenText = cmdGreenText,
-                                textPrimary = textPrimary,
-                                textMuted = textMuted
-                            )
-                        }
-                    }
-
+                        Row(
+                            modifier = GlanceModifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             AlbumArtBox(
                                 playback = state.playback,
@@ -348,13 +355,10 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 modifier = GlanceModifier.defaultWeight(),
                                 horizontalAlignment = Alignment.Start
                             ) {
-                                Image(
-                                    provider = ImageProvider(state.dotTitleBitmap),
-                                    contentDescription = state.playback.title,
-                                    contentScale = ContentScale.Fit,
-                                    modifier = GlanceModifier
-                                        .wrapContentWidth()
-                                        .height(18.dp)
+                                DotMatrixTitleImage(
+                                    title = state.playback.title,
+                                    maxWidthDp = widgetSize.width.value - 108f,
+                                    textColor = textPrimary
                                 )
 
                                 Text(
@@ -434,16 +438,18 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
                     Row(
                         modifier = GlanceModifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.Top
                     ) {
                         for (index in 0 until TrackConstants.SLOTS_COUNT) {
-                            if (index > 0) Spacer(modifier = GlanceModifier.defaultWeight())
+                            if (index > 0) Spacer(modifier = GlanceModifier.width(5.dp))
                             CoverSlot(
                                 item = state.suggestions.getOrNull(index),
                                 slotIndex = index,
                                 coverSizeDp = coverSizeDp,
                                 pillColor = pillColor,
-                                cmdGreenText = cmdGreenText
+                                cmdGreenText = cmdGreenText,
+                                textPrimary = textPrimary,
+                                textMuted = textMuted
                             )
                         }
                     }
@@ -627,8 +633,8 @@ class YtmGlanceWidget : GlanceAppWidget() {
         }
     }
 
-       @Composable
-       private fun RowScope.CoverSlot(
+    @Composable
+    private fun RowScope.CoverSlot(
         item: Pair<TrackSuggestion, Bitmap?>?,
         slotIndex: Int,
         coverSizeDp: Dp,
@@ -716,7 +722,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
             )
         }
     }
-
 
     @Composable
     private fun IconActionPill(
@@ -909,7 +914,6 @@ class PlaySlotAction : ActionCallback {
         MusicRepository.recordLaunchedTrack(context, track)
         val previousTitle = MusicRepository.getCurrentTitle(context)
 
-        // Résolution directe de l'ID YouTube (0 ms si pré-chargé en cache, sinon résolution immédiate)
         val directVideoId = if (DeezerRecommendationEngine.isExternalRecId(track.videoId)) {
             DeezerRecommendationEngine.resolveYoutubeVideoId(context, track, allowRetryMiss = true)
         } else {
@@ -926,7 +930,6 @@ class PlaySlotAction : ActionCallback {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startFirstAvailable(context, ytmIntent, browserFallback)
         } else {
-            // Secours si hors ligne ou introuvable sur YouTube
             val searchQuery = "${track.artist} ${track.title}".trim()
             val playSearchIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
                 setPackage(TrackConstants.YTM_PACKAGE)
