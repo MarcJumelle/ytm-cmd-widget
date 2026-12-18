@@ -74,7 +74,10 @@ class YtmGlanceWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val initialState = MusicRepository.loadWidgetUiState(context)
 
-        if (initialState.suggestions.any { it.second == null }) {
+        val needsBackgroundPrep = initialState.suggestions.any { (track, bmp) ->
+            bmp == null || DeezerRecommendationEngine.needsYoutubeIdPrefetch(context, track.videoId)
+        }
+        if (needsBackgroundPrep) {
             SuggestionsWorker.enqueue(context, initialState.activeStyle, forceNetwork = false)
         }
 
@@ -748,6 +751,20 @@ private fun dispatchMediaButton(context: Context, keyCode: Int): Boolean? {
     }
 }
 
+private fun startFirstAvailable(context: Context, primary: Intent, fallback: Intent): Boolean {
+    return try {
+        context.startActivity(primary)
+        true
+    } catch (_: Exception) {
+        try {
+            context.startActivity(fallback)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
 class PlayPauseAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val optimisticPlaying = dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
@@ -840,7 +857,24 @@ class PlaySlotAction : ActionCallback {
         MusicRepository.recordLaunchedTrack(context, track)
         val previousTitle = MusicRepository.getCurrentTitle(context)
 
-        val launchIntent = if (DeezerRecommendationEngine.isExternalRecId(track.videoId)) {
+        // Résolution directe de l'ID YouTube (0 ms si pré-chargé en cache, sinon résolution immédiate)
+        val directVideoId = if (DeezerRecommendationEngine.isExternalRecId(track.videoId)) {
+            DeezerRecommendationEngine.resolveYoutubeVideoId(context, track, allowRetryMiss = true)
+        } else {
+            track.videoId
+        }
+
+        val launched = if (!directVideoId.isNullOrBlank()) {
+            val audioUri = Uri.parse("https://music.youtube.com/watch?v=$directVideoId")
+            val ytmIntent = Intent(Intent.ACTION_VIEW, audioUri).apply {
+                setPackage(TrackConstants.YTM_PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val browserFallback = Intent(Intent.ACTION_VIEW, audioUri)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startFirstAvailable(context, ytmIntent, browserFallback)
+        } else {
+            // Secours si hors ligne ou introuvable sur YouTube
             val searchQuery = "${track.artist} ${track.title}".trim()
             val playSearchIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
                 setPackage(TrackConstants.YTM_PACKAGE)
@@ -850,37 +884,19 @@ class PlaySlotAction : ActionCallback {
                 putExtra(SearchManager.QUERY, searchQuery)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
-            if (playSearchIntent.resolveActivity(context.packageManager) != null) {
-                playSearchIntent
-            } else {
-                val q = URLEncoder.encode(searchQuery, "UTF-8")
-                Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$q"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        } else {
-            val audioUri = Uri.parse("https://music.youtube.com/watch?v=${track.videoId}")
-            val ytmIntent = Intent(Intent.ACTION_VIEW, audioUri).apply {
-                setPackage(TrackConstants.YTM_PACKAGE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            if (ytmIntent.resolveActivity(context.packageManager) != null) {
-                ytmIntent
-            } else {
-                Intent(Intent.ACTION_VIEW, audioUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
+            val q = URLEncoder.encode(searchQuery, "UTF-8")
+            val webSearchFallback = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$q"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startFirstAvailable(context, playSearchIntent, webSearchFallback)
         }
 
-        try {
-            context.startActivity(launchIntent)
-        } catch (_: Exception) {
-            return
-        }
+        if (!launched) return
 
         val replaceResult = MusicRepository.replaceSlotWithNewTrack(context, index, track.videoId)
         if (replaceResult != null) {
-            val (style, needsArt) = replaceResult
+            val (style, needsWork) = replaceResult
             YtmGlanceWidget().updateAll(context)
-            if (needsArt) {
+            if (needsWork) {
                 SuggestionsWorker.enqueue(context, style = style, forceNetwork = false)
             }
         }
