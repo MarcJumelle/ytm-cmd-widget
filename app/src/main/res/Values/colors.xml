@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_bg">#FF080808</color>
+    <color name="oled_black">#FF000000</color>
+    <color name="card_bg">#FF141414</color>
+    <color name="pill_dark">#FF1D1D1D</color>
+    <color name="border_subtle">#FF2E2E2E</color>
+    <color name="cmd_green">#FF38B05A</color>
+    <color name="cmd_green_dim">#2238B05A</color>
+    <color name="text_primary">#FFF5F5F5</color>
+    <color name="text_muted">#FF8A8A8A</color>
+</resources>
