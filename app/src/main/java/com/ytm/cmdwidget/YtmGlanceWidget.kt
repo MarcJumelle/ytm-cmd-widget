@@ -1,11 +1,13 @@
 package com.ytm.cmdwidget
 
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.view.KeyEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -54,6 +56,7 @@ import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import kotlinx.coroutines.delay
+import java.net.URLEncoder
 
 class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = YtmGlanceWidget()
@@ -119,9 +122,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
         }
     }
 
-    // ====================================================
-    // MODE COMPACT 4x2 (MVP 2) : Lecteur + Onglets styles
-    // ====================================================
     @Composable
     private fun CompactWidgetLayout(
         state: WidgetUiState,
@@ -230,9 +230,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
         }
     }
 
-    // ====================================================
-    // MODE COMPLET 4x3 (MVP 3) : Lecteur + 4 pochettes 1:1
-    // ====================================================
     @Composable
     private fun ExpandedWidgetLayout(
         state: WidgetUiState,
@@ -245,9 +242,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
         borderColor: Color
     ) {
         val widgetSize = LocalSize.current
-        // Largeur utile : bordures (2dp) + padding (18dp) + 3 espaces min (20dp)
         val maxFromWidth = (widgetSize.width.value - 40f) / 4f
-        // Hauteur hors pochettes : Bloc 1 (~137dp) + gap (6dp) + Bloc 2 hors pochettes (~57dp) + marge (2dp)
         val maxFromHeight = widgetSize.height.value - 202f
         val coverSizeDp = minOf(maxFromWidth, maxFromHeight).coerceIn(52f, 86f).dp
 
@@ -257,7 +252,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
                 .wrapContentHeight()
                 .background(Color.Transparent)
         ) {
-            // BLOC 1 : LECTEUR NOTHING OS / CMD
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -401,7 +395,6 @@ class YtmGlanceWidget : GlanceAppWidget() {
 
             Spacer(modifier = GlanceModifier.height(6.dp))
 
-            // BLOC 2 : STYLES + 4 POCHETTES CARRÉES 1:1
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -846,16 +839,35 @@ class PlaySlotAction : ActionCallback {
 
         MusicRepository.recordLaunchedTrack(context, track)
         val previousTitle = MusicRepository.getCurrentTitle(context)
-        val audioUri = Uri.parse("https://music.youtube.com/watch?v=${track.videoId}")
 
-        val ytmIntent = Intent(Intent.ACTION_VIEW, audioUri).apply {
-            setPackage(TrackConstants.YTM_PACKAGE)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        val launchIntent = if (ytmIntent.resolveActivity(context.packageManager) != null) {
-            ytmIntent
+        val launchIntent = if (DeezerRecommendationEngine.isExternalRecId(track.videoId)) {
+            val searchQuery = "${track.artist} ${track.title}".trim()
+            val playSearchIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                setPackage(TrackConstants.YTM_PACKAGE)
+                putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/audio")
+                putExtra(MediaStore.EXTRA_MEDIA_ARTIST, track.artist)
+                putExtra(MediaStore.EXTRA_MEDIA_TITLE, track.title)
+                putExtra(SearchManager.QUERY, searchQuery)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            if (playSearchIntent.resolveActivity(context.packageManager) != null) {
+                playSearchIntent
+            } else {
+                val q = URLEncoder.encode(searchQuery, "UTF-8")
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$q"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         } else {
-            Intent(Intent.ACTION_VIEW, audioUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val audioUri = Uri.parse("https://music.youtube.com/watch?v=${track.videoId}")
+            val ytmIntent = Intent(Intent.ACTION_VIEW, audioUri).apply {
+                setPackage(TrackConstants.YTM_PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            if (ytmIntent.resolveActivity(context.packageManager) != null) {
+                ytmIntent
+            } else {
+                Intent(Intent.ACTION_VIEW, audioUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
 
         try {
@@ -864,7 +876,6 @@ class PlaySlotAction : ActionCallback {
             return
         }
 
-        // Remplace tout de suite la suggestion lancée dans le bloc du bas
         val replaceResult = MusicRepository.replaceSlotWithNewTrack(context, index, track.videoId)
         if (replaceResult != null) {
             val (style, needsArt) = replaceResult
@@ -876,7 +887,7 @@ class PlaySlotAction : ActionCallback {
 
         var started = false
         var elapsed = 0L
-        while (elapsed < 2500L) {
+        while (elapsed < 4500L) {
             delay(300L)
             elapsed += 300L
             MusicListenerService.syncWithActiveMediaSessionSuspend(context)
@@ -905,4 +916,3 @@ class PlaySlotAction : ActionCallback {
         YtmGlanceWidget().updateAll(context)
     }
 }
-
