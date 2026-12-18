@@ -26,6 +26,7 @@ import androidx.glance.LocalSize
 import androidx.glance.action.Action
 import androidx.glance.action.ActionParameters
 import androidx.glance.action.actionParametersOf
+import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
@@ -328,6 +329,7 @@ class YtmGlanceWidget : GlanceAppWidget() {
                                 modifier = GlanceModifier
                                     .background(pillColor)
                                     .cornerRadius(8.dp)
+                                    .clickable(actionStartActivity<MainActivity>())
                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
                                 val badgeSuffix = if (state.isRefreshing) " ..." else ""
