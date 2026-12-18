@@ -1240,7 +1240,7 @@ object DeezerRecommendationEngine {
         }
     }
 
-    private fun httpPostJson(
+        private fun httpPostJson(
         urlString: String,
         jsonBody: String,
         timeoutMs: Int = 2500,
@@ -1251,4 +1251,153 @@ object DeezerRecommendationEngine {
             val bytes = jsonBody.toByteArray(Charsets.UTF_8)
             conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                doOutput
+                doOutput = true
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setFixedLengthStreamingMode(bytes.size)
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            conn.outputStream.use { it.write(bytes) }
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.use { readStreamWithLimit(it, MAX_HTTP_BYTES) }
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun ytIdCacheFile(context: Context): File = File(context.filesDir, YT_ID_CACHE_FILE)
+
+    private fun loadYtIdCacheLocked(context: Context): LinkedHashMap<String, String> {
+        cachedYtIds?.let { return it }
+        val result = LinkedHashMap<String, String>()
+        try {
+            val file = ytIdCacheFile(context)
+            if (file.exists()) {
+                val obj = JSONObject(file.readText())
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k)
+                    if (isExternalRecId(k) && YT_VIDEO_ID_REGEX.matches(v)) {
+                        result[k] = v
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+        cachedYtIds = result
+        return result
+    }
+
+    private fun saveYtIdCacheLocked(context: Context, map: LinkedHashMap<String, String>) {
+        var tempFile: File? = null
+        try {
+            val obj = JSONObject()
+            map.forEach { (k, v) -> obj.put(k, v) }
+            val target = ytIdCacheFile(context)
+            tempFile = File.createTempFile("ytm_ids_", ".tmp", context.filesDir)
+            tempFile.writeText(obj.toString())
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                if (tempFile != null && tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun historyFile(context: Context): File = File(context.filesDir, HISTORY_FILE)
+
+    private fun loadHistoryLocked(context: Context): MutableMap<String, HistoryEntry> {
+        cachedHistory?.let { return it }
+        val result = LinkedHashMap<String, HistoryEntry>()
+        try {
+            val file = historyFile(context)
+            if (file.exists()) {
+                val arr = JSONArray(file.readText())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val key = obj.optString("key")
+                    val title = obj.optString("title")
+                    val artist = obj.optString("artist")
+                    if (key.isBlank() || title.isBlank() || artist.isBlank()) continue
+                    val stylesArr = obj.optJSONArray("styles")
+                    val styles = if (stylesArr != null) {
+                        buildList {
+                            for (j in 0 until stylesArr.length()) {
+                                val s = stylesArr.optString(j)
+                                if (s.isNotBlank()) add(s)
+                            }
+                        }
+                    } else emptyList()
+
+                    result[key] = HistoryEntry(
+                        key = key,
+                        title = title,
+                        artist = artist,
+                        playCount = obj.optInt("playCount", 0),
+                        skipCount = obj.optInt("skipCount", 0),
+                        liked = obj.optBoolean("liked", false),
+                        disliked = obj.optBoolean("disliked", false),
+                        lastPlayedAt = obj.optLong("lastPlayedAt", 0L),
+                        styles = styles,
+                        tagsCheckedAt = obj.optLong("tagsCheckedAt", 0L),
+                        deezerArtistId = obj.optLong("deezerArtistId", 0L)
+                    )
+                }
+            }
+        } catch (_: Exception) { }
+        cachedHistory = result
+        return result
+    }
+
+    private fun pruneHistoryLocked(map: MutableMap<String, HistoryEntry>) {
+        if (map.size <= MAX_HISTORY_ENTRIES) return
+        val toRemove = map.values
+            .filter { !it.liked && !it.disliked }
+            .sortedBy { it.lastPlayedAt }
+            .take(map.size - MAX_HISTORY_ENTRIES)
+        toRemove.forEach { map.remove(it.key) }
+    }
+
+    private fun saveHistoryLocked(context: Context, map: MutableMap<String, HistoryEntry>) {
+        var tempFile: File? = null
+        try {
+            val arr = JSONArray()
+            map.values.forEach { e ->
+                arr.put(
+                    JSONObject().apply {
+                        put("key", e.key)
+                        put("title", e.title)
+                        put("artist", e.artist)
+                        put("playCount", e.playCount)
+                        put("skipCount", e.skipCount)
+                        put("liked", e.liked)
+                        put("disliked", e.disliked)
+                        put("lastPlayedAt", e.lastPlayedAt)
+                        put("styles", JSONArray(e.styles))
+                        put("tagsCheckedAt", e.tagsCheckedAt)
+                        put("deezerArtistId", e.deezerArtistId)
+                    }
+                )
+            }
+            val target = historyFile(context)
+            tempFile = File.createTempFile("ytm_hist_", ".tmp", context.filesDir)
+            tempFile.writeText(arr.toString())
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                if (tempFile != null && tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) { }
+        }
+    }
+}
