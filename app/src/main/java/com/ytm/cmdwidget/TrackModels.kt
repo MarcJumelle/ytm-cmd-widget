@@ -3,12 +3,6 @@ package com.ytm.cmdwidget
 import java.text.Normalizer
 import java.util.Locale
 
-data class StyleConfig(
-    val id: String,
-    val chipLabel: String,
-    val playlistId: String
-)
-
 data class TrackSuggestion(
     val videoId: String,
     val title: String,
