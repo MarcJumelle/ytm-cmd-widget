@@ -4,6 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,11 +88,14 @@ object WidgetConfigStore {
     const val MAX_CHIP_LABEL_LEN = 7
     const val MAX_BADGE_LABEL_LEN = 24
     const val MAX_SEEDS_PER_STYLE = 10
+    const val DEFAULT_SEEDS_PER_STYLE = 3
     // Conservé temporairement pour ne pas casser MainActivity avant mise à jour
     const val MAX_SEEDS = 80
 
     private const val GLOBAL_SEED_BUCKET = "__global__"
     private const val CONFIG_FILE = "widget_config.json"
+    private const val SEED_META_PREFS = "ytm_cmd_seed_meta"
+    private const val KEY_AUTO_SEED_KEYS = "auto_seed_keys"
     private const val MAX_HTTP_BYTES = 512 * 1024
     private const val MAX_IMG_BYTES = 1024 * 1024
     private const val GENRES_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
@@ -122,6 +128,50 @@ object WidgetConfigStore {
         StylePreset("pop", "POP", "POP"),
         StylePreset("lo-fi", "LO-FI", "LO-FI CHILL"),
         StylePreset("classical", "CLASS.", "CLASSIQUE")
+    )
+
+    // Synonymes EN/FR vers les noms officiels retournés par /genre (aucun ID figé)
+    private val CHART_GENRE_ALIASES: Map<String, List<String>> = mapOf(
+        "metal" to listOf("metal"),
+        "rock" to listOf("rock"),
+        "jazz" to listOf("jazz"),
+        "electro" to listOf("electro", "electronic", "dance"),
+        "electronic" to listOf("electro", "electronic", "dance"),
+        "pop" to listOf("pop"),
+        "hip hop" to listOf("rap hip hop", "hip hop", "rap"),
+        "rap" to listOf("rap hip hop", "rap", "hip hop"),
+        "french pop" to listOf("chanson francaise", "variete francaise", "french chanson"),
+        "chanson francaise" to listOf("chanson francaise", "variete francaise", "french chanson"),
+        "variete francaise" to listOf("chanson francaise", "variete francaise", "french chanson"),
+        "classical" to listOf("classique", "classical"),
+        "classique" to listOf("classique", "classical"),
+        "reggae" to listOf("reggae"),
+        "blues" to listOf("blues"),
+        "soul funk" to listOf("soul funk", "funk", "soul"),
+        "funk" to listOf("soul funk", "funk"),
+        "soul" to listOf("soul funk", "soul")
+    )
+
+    // Requêtes où /search?order=RANKING trié par rank donne des titres plus fidèles qu'un chart parent trop large
+    private val PREFER_RANKED_SEARCH_QUERIES: Set<String> = setOf(
+        "classic rock",
+        "indie",
+        "indie rock",
+        "punk rock",
+        "lofi",
+        "lo fi",
+        "ambient",
+        "acoustic",
+        "house",
+        "techno",
+        "synthwave",
+        "disco",
+        "drum and bass",
+        "rap francais",
+        "french rap",
+        "pop francaise",
+        "rock francais",
+        "french touch"
     )
 
     private val lock = Any()
@@ -195,6 +245,18 @@ object WidgetConfigStore {
             .replace(Regex("[^a-z0-9]+"), " ")
             .trim()
 
+    fun markSeedAsManual(context: Context, key: String) {
+        if (key.isBlank()) return
+        val current = getAutoSeedKeys(context)
+        if (key in current) {
+            setAutoSeedKeys(context, current - key)
+        }
+    }
+
+    fun forgetAutoSeedKey(context: Context, key: String) {
+        markSeedAsManual(context, key)
+    }
+
     fun normalizeStyles(styles: List<StyleConfig>): List<StyleConfig> {
         if (styles.isEmpty()) return DEFAULT_STYLES
         val seenIds = mutableSetOf<String>()
@@ -258,8 +320,10 @@ object WidgetConfigStore {
         return normalized
     }
 
-    fun resetToDefaults(context: Context): WidgetConfig =
-        save(context, WidgetConfig())
+    fun resetToDefaults(context: Context): WidgetConfig {
+        setAutoSeedKeys(context, emptySet())
+        return save(context, WidgetConfig())
+    }
 
     fun exportToJsonString(context: Context): String =
         serializeConfig(get(context)).toString(2)
@@ -267,6 +331,7 @@ object WidgetConfigStore {
     fun importFromJsonString(context: Context, rawJson: String): Result<WidgetConfig> =
         runCatching {
             val parsed = parseConfig(JSONObject(rawJson))
+            setAutoSeedKeys(context, emptySet())
             save(context, parsed)
         }
 
@@ -347,35 +412,177 @@ object WidgetConfigStore {
             .take(limit)
     }
 
-    suspend fun searchDeezerTracks(query: String, limit: Int = 10): List<DeezerTrackHit> =
-        withContext(Dispatchers.IO) {
-            val trimmed = query.trim()
-            if (trimmed.isBlank()) return@withContext emptyList()
-            val encoded = URLEncoder.encode(trimmed, "UTF-8")
-            val json = httpGetString("https://api.deezer.com/search?q=$encoded&limit=$limit")
-                ?: return@withContext emptyList()
-            try {
-                val arr = JSONObject(json).optJSONArray("data") ?: return@withContext emptyList()
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val title = obj.optString("title").trim()
-                        val artistObj = obj.optJSONObject("artist")
-                        val artist = artistObj?.optString("name")?.trim().orEmpty()
-                        val artistId = artistObj?.optLong("id", 0L) ?: 0L
-                        val albumObj = obj.optJSONObject("album")
-                        val coverUrl = albumObj?.optString("cover_medium")
-                            ?.takeIf { it.isNotBlank() }
-                            ?: albumObj?.optString("cover_small")?.takeIf { it.isNotBlank() }
-                        if (title.isNotBlank() && artist.isNotBlank()) {
-                            add(DeezerTrackHit(title, artist, artistId, coverUrl))
-                        }
-                    }
-                }
-            } catch (_: Exception) {
+    suspend fun searchDeezerTracks(
+        query: String,
+        limit: Int = 10,
+        order: String? = null
+    ): List<DeezerTrackHit> = withContext(Dispatchers.IO) {
+        fetchRankedDeezerTracks(query, limit, order)
+            .map { (_, track) ->
+                DeezerTrackHit(
+                    title = track.title,
+                    artist = track.artist,
+                    deezerArtistId = track.deezerArtistId,
+                    coverUrl = track.coverUrl
+                )
+            }
+    }
+
+    suspend fun fetchTopTracksForGenre(
+        genreId: Long,
+        styleId: String,
+        limit: Int = DEFAULT_SEEDS_PER_STYLE
+    ): List<SeedTrack> = withContext(Dispatchers.IO) {
+        val fetchCount = (limit * 5).coerceIn(10, 25)
+        val json = httpGetString("https://api.deezer.com/chart/$genreId/tracks?limit=$fetchCount")
+            ?: return@withContext emptyList()
+        val parsed = parseTrackArray(json, styleId)
+        pickDiverseTopSeeds(parsed, limit)
+    }
+
+    suspend fun fetchTopTracksForStyle(
+        style: StyleConfig,
+        genres: List<DeezerGenreTag>,
+        limit: Int = DEFAULT_SEEDS_PER_STYLE
+    ): List<SeedTrack> = withContext(Dispatchers.IO) {
+        val normQuery = normalizeForMatch(style.apiQuery)
+        val preferSearch = normQuery in PREFER_RANKED_SEARCH_QUERIES
+
+        val fromChart = if (!preferSearch) {
+            val matchedGenre = resolveGenreForQuery(normQuery, genres)
+            if (matchedGenre != null) {
+                fetchTopTracksForGenre(matchedGenre.id, style.id, limit)
+            } else {
                 emptyList()
             }
+        } else {
+            emptyList()
         }
+
+        if (fromChart.isNotEmpty()) return@withContext fromChart
+
+        val searchLimit = (limit * 7).coerceIn(15, 25)
+        val ranked = fetchRankedDeezerTracks(style.apiQuery, searchLimit, order = "RANKING")
+            .ifEmpty { fetchRankedDeezerTracks(style.apiQuery, searchLimit, order = null) }
+            .sortedByDescending { it.first }
+            .map { (_, t) ->
+                SeedTrack(
+                    key = buildSeedKey(t.title, t.artist),
+                    title = t.title,
+                    artist = t.artist,
+                    deezerArtistId = t.deezerArtistId,
+                    coverUrl = t.coverUrl,
+                    styleId = style.id
+                )
+            }
+        if (ranked.isNotEmpty()) {
+            return@withContext pickDiverseTopSeeds(ranked, limit)
+        }
+
+        // Dernier repli si la requête spécifique ne donne rien : chart parent si disponible
+        val fallbackGenre = resolveGenreForQuery(normQuery, genres)
+        if (fallbackGenre != null) {
+            fetchTopTracksForGenre(fallbackGenre.id, style.id, limit)
+        } else {
+            emptyList()
+        }
+    }
+
+    suspend fun populateDefaultSeedsForMissingStyles(
+        context: Context,
+        perStyleLimit: Int = DEFAULT_SEEDS_PER_STYLE,
+        targetStyles: List<StyleConfig>? = null,
+        replacePreviousAutoSeeds: Boolean = false
+    ): WidgetConfig = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val current = get(appCtx)
+        val stylesToCover = (targetStyles ?: current.enabledStyles())
+            .take(MAX_ACTIVE_STYLES)
+        if (stylesToCover.isEmpty()) return@withContext current
+
+        val oldAutoKeys = getAutoSeedKeys(appCtx)
+        val keptSeeds = if (replacePreviousAutoSeeds) {
+            current.seeds.filterNot { it.key in oldAutoKeys }
+        } else {
+            current.seeds
+        }
+
+        val missingStyles = stylesToCover.filter { st ->
+            keptSeeds.none { it.styleId == st.id }
+        }
+        if (missingStyles.isEmpty()) {
+            return@withContext if (replacePreviousAutoSeeds && keptSeeds.size != current.seeds.size) {
+                setAutoSeedKeys(appCtx, emptySet())
+                val updated = save(appCtx, current.copy(seeds = keptSeeds))
+                DeezerRecommendationEngine.applyConfigSeeds(appCtx, updated.seeds)
+                updated
+            } else {
+                current
+            }
+        }
+
+        val genres = fetchDeezerGenres()
+        val fetchedByStyle = coroutineScope {
+            missingStyles.map { style ->
+                async {
+                    style.id to fetchTopTracksForStyle(style, genres, limit = perStyleLimit)
+                }
+            }.awaitAll()
+        }
+
+        val usedKeys = keptSeeds.map { it.key }.toMutableSet()
+        val addedSeeds = mutableListOf<SeedTrack>()
+        val newAutoKeys = if (replacePreviousAutoSeeds) mutableSetOf() else oldAutoKeys.toMutableSet()
+        val now = System.currentTimeMillis()
+        var orderOffset = 0L
+
+        fetchedByStyle.forEach { (styleId, candidates) ->
+            val maxAllowed = (MAX_SEEDS_PER_STYLE - keptSeeds.count { it.styleId == styleId })
+                .coerceAtLeast(0)
+                .coerceAtMost(perStyleLimit)
+            var count = 0
+            for (seed in candidates) {
+                if (count >= maxAllowed) break
+                if (usedKeys.add(seed.key)) {
+                    addedSeeds.add(seed.copy(styleId = styleId, addedAt = now - orderOffset))
+                    newAutoKeys.add(seed.key)
+                    orderOffset++
+                    count++
+                }
+            }
+        }
+
+        if (addedSeeds.isEmpty()) {
+            return@withContext if (replacePreviousAutoSeeds && keptSeeds.size != current.seeds.size) {
+                setAutoSeedKeys(appCtx, emptySet())
+                val updated = save(appCtx, current.copy(seeds = keptSeeds))
+                DeezerRecommendationEngine.applyConfigSeeds(appCtx, updated.seeds)
+                updated
+            } else {
+                current
+            }
+        }
+
+        val mergedSeeds = keptSeeds + addedSeeds
+        setAutoSeedKeys(appCtx, newAutoKeys)
+        val updated = save(appCtx, current.copy(seeds = mergedSeeds))
+        DeezerRecommendationEngine.applyConfigSeeds(appCtx, updated.seeds)
+        updated
+    }
+
+    suspend fun populateDefaultSeedsIfEmpty(
+        context: Context,
+        perStyleLimit: Int = DEFAULT_SEEDS_PER_STYLE
+    ): WidgetConfig = withContext(Dispatchers.IO) {
+        val current = get(context)
+        if (current.seeds.isNotEmpty()) return@withContext current
+        populateDefaultSeedsForMissingStyles(
+            context = context,
+            perStyleLimit = perStyleLimit,
+            targetStyles = current.enabledStyles(),
+            replacePreviousAutoSeeds = false
+        )
+    }
 
     suspend fun downloadCoverBitmap(urlString: String): Bitmap? =
         withContext(Dispatchers.IO) {
@@ -400,6 +607,133 @@ object WidgetConfigStore {
                 conn?.disconnect()
             }
         }
+
+    private fun resolveGenreForQuery(
+        normQuery: String,
+        genres: List<DeezerGenreTag>
+    ): DeezerGenreTag? {
+        if (genres.isEmpty() || normQuery.isBlank()) return null
+        val normalizedGenres = genres.map { it to normalizeForMatch(it.name) }
+        val aliases = CHART_GENRE_ALIASES[normQuery].orEmpty()
+
+        for (alias in aliases) {
+            normalizedGenres.firstOrNull { it.second == alias }?.let { return it.first }
+        }
+        normalizedGenres.firstOrNull { it.second == normQuery }?.let { return it.first }
+        for (alias in aliases) {
+            normalizedGenres.firstOrNull { it.second.contains(alias) }?.let { return it.first }
+        }
+        return null
+    }
+
+    private fun fetchRankedDeezerTracks(
+        query: String,
+        limit: Int,
+        order: String?
+    ): List<Pair<Long, SeedTrack>> {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val encoded = URLEncoder.encode(trimmed, "UTF-8")
+        val orderParam = if (!order.isNullOrBlank()) "&order=$order" else ""
+        val json = httpGetString("https://api.deezer.com/search?q=$encoded&limit=$limit$orderParam")
+            ?: return emptyList()
+        return try {
+            val arr = JSONObject(json).optJSONArray("data") ?: return emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val title = obj.optString("title").trim()
+                    val artistObj = obj.optJSONObject("artist")
+                    val artist = artistObj?.optString("name")?.trim().orEmpty()
+                    val artistId = artistObj?.optLong("id", 0L) ?: 0L
+                    val albumObj = obj.optJSONObject("album")
+                    val coverUrl = albumObj?.optString("cover_medium")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: albumObj?.optString("cover_small")?.takeIf { it.isNotBlank() }
+                    val rank = obj.optLong("rank", 0L)
+                    if (title.isNotBlank() && artist.isNotBlank()) {
+                        add(
+                            rank to SeedTrack(
+                                key = buildSeedKey(title, artist),
+                                title = title,
+                                artist = artist,
+                                deezerArtistId = artistId,
+                                coverUrl = coverUrl,
+                                styleId = null
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun parseTrackArray(json: String, styleId: String): List<SeedTrack> {
+        return try {
+            val arr = JSONObject(json).optJSONArray("data") ?: return emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val title = obj.optString("title").trim()
+                    val artistObj = obj.optJSONObject("artist")
+                    val artist = artistObj?.optString("name")?.trim().orEmpty()
+                    val artistId = artistObj?.optLong("id", 0L) ?: 0L
+                    val albumObj = obj.optJSONObject("album")
+                    val coverUrl = albumObj?.optString("cover_medium")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: albumObj?.optString("cover_small")?.takeIf { it.isNotBlank() }
+                    if (title.isNotBlank() && artist.isNotBlank()) {
+                        add(
+                            SeedTrack(
+                                key = buildSeedKey(title, artist),
+                                title = title,
+                                artist = artist,
+                                deezerArtistId = artistId,
+                                coverUrl = coverUrl,
+                                styleId = styleId
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun pickDiverseTopSeeds(candidates: List<SeedTrack>, limit: Int): List<SeedTrack> {
+        val unique = candidates.distinctBy { it.key }
+        val result = mutableListOf<SeedTrack>()
+        val usedArtists = mutableSetOf<String>()
+        val overflow = mutableListOf<SeedTrack>()
+
+        for (track in unique) {
+            val normArtist = normalizeForMatch(track.artist)
+            if (normArtist.isNotBlank() && usedArtists.add(normArtist)) {
+                result.add(track)
+                if (result.size >= limit) return result
+            } else {
+                overflow.add(track)
+            }
+        }
+        for (track in overflow) {
+            result.add(track)
+            if (result.size >= limit) break
+        }
+        return result
+    }
+
+    private fun getAutoSeedKeys(context: Context): Set<String> {
+        val prefs = context.applicationContext.getSharedPreferences(SEED_META_PREFS, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_AUTO_SEED_KEYS, emptySet())?.toSet().orEmpty()
+    }
+
+    private fun setAutoSeedKeys(context: Context, keys: Set<String>) {
+        val prefs = context.applicationContext.getSharedPreferences(SEED_META_PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(KEY_AUTO_SEED_KEYS, keys.toSet()).apply()
+    }
 
     private fun ensureLoaded(context: Context) {
         if (loaded) return
