@@ -94,6 +94,17 @@ private enum class ConfigTab(val label: String) {
     SYSTEM("SYST.")
 }
 
+private enum class InspirationsSubTab(val label: String) {
+    SEEDS("INSPIRATIONS"),
+    FEEDBACK("LIKÉS / DISLIKÉS")
+}
+
+private enum class FeedbackFilter {
+    ALL,
+    LIKED,
+    DISLIKED
+}
+
 private data class CmdPalette(
     val rootBg: Color = Color(0xFF0A0A0A),
     val cardSurface: Color = Color(0xFF141414),
@@ -978,6 +989,7 @@ private fun SeedsTabContent(
     val scope = rememberCoroutineScope()
     val enabledStyles = savedConfig.enabledStyles()
 
+    var subTab by remember { mutableStateOf(InspirationsSubTab.SEEDS) }
     var targetStyleId by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
@@ -991,6 +1003,34 @@ private fun SeedsTabContent(
 
     val targetLabel = targetStyleId?.let { id -> savedConfig.findStyle(id)?.chipLabel ?: "AUTO" } ?: "AUTO"
     val targetCount = WidgetConfigStore.seedCountForStyle(savedConfig, targetStyleId)
+
+    CmdCard(palette = palette) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            InspirationsSubTab.values().forEach { tab ->
+                val selected = tab == subTab
+                CmdPillButton(
+                    text = tab.label,
+                    bg = if (selected) palette.cmdGreen else palette.pill,
+                    fg = if (selected) Color.Black else palette.textMuted,
+                    modifier = Modifier.weight(1f),
+                    height = 30.dp,
+                    fontSize = 9.sp,
+                    onClick = { subTab = tab }
+                )
+            }
+        }
+    }
+
+    if (subTab == InspirationsSubTab.FEEDBACK) {
+        FeedbackTracksSection(
+            palette = palette,
+            onStatus = onError
+        )
+        return
+    }
 
     LaunchedEffect(searchResults) {
         searchResults.forEach { hit ->
@@ -1368,6 +1408,218 @@ private fun SeedsTabContent(
                             height = 28.dp,
                             fontSize = 11.sp,
                             onClick = { pendingRemoveKey = seed.key }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeedbackTracksSection(
+    palette: CmdPalette,
+    onStatus: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var items by remember { mutableStateOf<List<FeedbackTrackItem>>(emptyList()) }
+    var filter by remember { mutableStateOf(FeedbackFilter.ALL) }
+    var isLoading by remember { mutableStateOf(true) }
+
+    fun reload() {
+        scope.launch {
+            isLoading = true
+            items = withContext(Dispatchers.IO) { MusicRepository.getFeedbackTracks(context) }
+            isLoading = false
+        }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    val likedCount = items.count { it.status == TrackFeedback.LIKED }
+    val dislikedCount = items.count { it.status == TrackFeedback.DISLIKED }
+    val displayed = when (filter) {
+        FeedbackFilter.ALL -> items
+        FeedbackFilter.LIKED -> items.filter { it.status == TrackFeedback.LIKED }
+        FeedbackFilter.DISLIKED -> items.filter { it.status == TrackFeedback.DISLIKED }
+    }
+
+    fun applyChange(item: FeedbackTrackItem, nextStatus: TrackFeedback) {
+        scope.launch {
+            items = withContext(Dispatchers.IO) {
+                val updated = MusicRepository.updateFeedbackFromApp(context, item, nextStatus)
+                YtmGlanceWidget().updateAll(context)
+                updated
+            }
+            val msg = when (nextStatus) {
+                TrackFeedback.LIKED -> "Passé en liké : ${item.title}"
+                TrackFeedback.DISLIKED -> "Passé en disliké : ${item.title}"
+                TrackFeedback.NONE -> if (item.status == TrackFeedback.LIKED) {
+                    "Like retiré : ${item.title}"
+                } else {
+                    "Dislike retiré : ${item.title}"
+                }
+            }
+            onStatus(msg)
+        }
+    }
+
+    CmdCard(palette = palette) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CmdText(
+                text = "AVIS WIDGET (${items.size})",
+                color = palette.cmdGreenText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f)
+            )
+            CmdPillButton(
+                text = "↻",
+                bg = palette.pill,
+                fg = palette.textMuted,
+                width = 28.dp,
+                height = 28.dp,
+                fontSize = 12.sp,
+                onClick = { reload() }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            CmdPillButton(
+                text = "TOUS (${items.size})",
+                bg = if (filter == FeedbackFilter.ALL) palette.cmdGreen else palette.pill,
+                fg = if (filter == FeedbackFilter.ALL) Color.Black else palette.textMuted,
+                modifier = Modifier.weight(1f),
+                height = 28.dp,
+                fontSize = 9.sp,
+                onClick = { filter = FeedbackFilter.ALL }
+            )
+            CmdPillButton(
+                text = "♥ ($likedCount)",
+                bg = if (filter == FeedbackFilter.LIKED) palette.cmdGreen else palette.pill,
+                fg = if (filter == FeedbackFilter.LIKED) Color.Black else palette.cmdGreenText,
+                modifier = Modifier.weight(1f),
+                height = 28.dp,
+                fontSize = 9.sp,
+                onClick = { filter = FeedbackFilter.LIKED }
+            )
+            CmdPillButton(
+                text = "✕ ($dislikedCount)",
+                bg = if (filter == FeedbackFilter.DISLIKED) palette.danger else palette.pill,
+                fg = if (filter == FeedbackFilter.DISLIKED) Color.Black else palette.danger,
+                modifier = Modifier.weight(1f),
+                height = 28.dp,
+                fontSize = 9.sp,
+                onClick = { filter = FeedbackFilter.DISLIKED }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(5.dp))
+        CmdText(
+            text = "Touchez le statut actif pour le retirer, ou l'autre bouton pour inverser.",
+            color = palette.textMuted,
+            fontSize = 9.sp,
+            maxLines = 2
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        when {
+            isLoading -> {
+                CmdText(
+                    text = "Chargement des titres...",
+                    color = palette.textMuted,
+                    fontSize = 10.sp
+                )
+            }
+            displayed.isEmpty() -> {
+                val emptyText = when (filter) {
+                    FeedbackFilter.ALL -> "Aucun titre liké ou disliké pour l'instant. Utilisez ♥ ou ✕ sur le widget."
+                    FeedbackFilter.LIKED -> "Aucun titre liké."
+                    FeedbackFilter.DISLIKED -> "Aucun titre disliké."
+                }
+                CmdText(
+                    text = emptyText,
+                    color = palette.textMuted,
+                    fontSize = 10.sp,
+                    maxLines = 3
+                )
+            }
+            else -> {
+                displayed.forEachIndexed { idx, item ->
+                    if (idx > 0) Spacer(modifier = Modifier.height(5.dp))
+                    val isLiked = item.status == TrackFeedback.LIKED
+                    val isDisliked = item.status == TrackFeedback.DISLIKED
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.pill)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.cardSurface)
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        ) {
+                            CmdText(
+                                text = if (isLiked) "♥" else "✕",
+                                color = if (isLiked) palette.cmdGreenText else palette.danger,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            CmdText(
+                                text = item.title,
+                                color = palette.textPrimary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            CmdText(
+                                text = item.artist,
+                                color = palette.textMuted,
+                                fontSize = 9.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        CmdPillButton(
+                            text = "♥",
+                            bg = if (isLiked) palette.cmdGreen else palette.cardSurface,
+                            fg = if (isLiked) Color.Black else palette.cmdGreenText,
+                            width = 30.dp,
+                            height = 28.dp,
+                            fontSize = 12.sp,
+                            onClick = {
+                                val next = if (isLiked) TrackFeedback.NONE else TrackFeedback.LIKED
+                                applyChange(item, next)
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        CmdPillButton(
+                            text = "✕",
+                            bg = if (isDisliked) palette.danger else palette.cardSurface,
+                            fg = if (isDisliked) Color.Black else palette.danger,
+                            width = 30.dp,
+                            height = 28.dp,
+                            fontSize = 11.sp,
+                            onClick = {
+                                val next = if (isDisliked) TrackFeedback.NONE else TrackFeedback.DISLIKED
+                                applyChange(item, next)
+                            }
                         )
                     }
                 }
