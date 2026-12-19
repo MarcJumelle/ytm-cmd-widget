@@ -18,6 +18,21 @@ import java.security.MessageDigest
 import java.text.Normalizer
 import java.util.Locale
 
+enum class TrackFeedback {
+    NONE,
+    LIKED,
+    DISLIKED
+}
+
+data class FeedbackTrackItem(
+    val key: String,
+    val title: String,
+    val artist: String,
+    val status: TrackFeedback,
+    val lastPlayedAt: Long,
+    val videoId: String? = null
+)
+
 object DeezerRecommendationEngine {
     const val ID_PREFIX = "dzr_"
 
@@ -79,6 +94,7 @@ object DeezerRecommendationEngine {
         val deezerArtistId: Long = 0L,
         val isSeed: Boolean = false,
         val seedStyleId: String? = null
+        val videoId: String? = null
     )
 
     private data class Candidate(
@@ -708,7 +724,8 @@ object DeezerRecommendationEngine {
         context: Context,
         rawTitle: String,
         rawArtist: String,
-        isLike: Boolean
+        isLike: Boolean,
+        videoId: String? = null
     ) = withContext(Dispatchers.IO) {
         val title = cleanTitle(rawTitle)
         val artist = cleanArtist(rawArtist)
@@ -725,9 +742,19 @@ object DeezerRecommendationEngine {
             val existing = map[key]
             map[key] = if (existing != null) {
                 if (isLike) {
-                    existing.copy(liked = true, disliked = false, lastPlayedAt = now)
+                    existing.copy(
+                        liked = true,
+                        disliked = false,
+                        lastPlayedAt = now,
+                        videoId = videoId ?: existing.videoId
+                    )
                 } else {
-                    existing.copy(liked = false, disliked = true, lastPlayedAt = now)
+                    existing.copy(
+                        liked = false,
+                        disliked = true,
+                        lastPlayedAt = now,
+                        videoId = videoId ?: existing.videoId
+                    )
                 }
             } else {
                 HistoryEntry(
@@ -736,11 +763,95 @@ object DeezerRecommendationEngine {
                     artist = artist,
                     liked = isLike,
                     disliked = !isLike,
-                    lastPlayedAt = now
+                    lastPlayedAt = now,
+                    videoId = videoId
                 )
             }
             pruneHistoryLocked(map)
             saveHistoryLocked(context.applicationContext, map)
+        }
+    }
+
+    suspend fun getFeedbackTracks(context: Context): List<FeedbackTrackItem> =
+        withContext(Dispatchers.IO) {
+            val appCtx = context.applicationContext
+            historyMutex.withLock {
+                loadHistoryLocked(appCtx).values
+                    .filter { it.liked || it.disliked }
+                    .sortedByDescending { it.lastPlayedAt }
+                    .map { entry ->
+                        FeedbackTrackItem(
+                            key = entry.key,
+                            title = entry.title,
+                            artist = entry.artist,
+                            status = if (entry.liked) TrackFeedback.LIKED else TrackFeedback.DISLIKED,
+                            lastPlayedAt = entry.lastPlayedAt,
+                            videoId = entry.videoId
+                        )
+                    }
+            }
+        }
+
+    suspend fun setTrackFeedback(
+        context: Context,
+        entryKey: String,
+        title: String,
+        artist: String,
+        status: TrackFeedback,
+        videoId: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val now = System.currentTimeMillis()
+        historyMutex.withLock {
+            val map = loadHistoryLocked(appCtx)
+            val resolvedKey = entryKey.takeIf { it.isNotBlank() && it in map }
+                ?: historyKey(cleanTitle(title), cleanArtist(artist))
+            val existing = map[resolvedKey]
+            if (existing != null) {
+                val updated = when (status) {
+                    TrackFeedback.LIKED -> existing.copy(
+                        liked = true,
+                        disliked = false,
+                        lastPlayedAt = now,
+                        videoId = videoId ?: existing.videoId
+                    )
+                    TrackFeedback.DISLIKED -> existing.copy(
+                        liked = false,
+                        disliked = true,
+                        lastPlayedAt = now,
+                        videoId = videoId ?: existing.videoId
+                    )
+                    TrackFeedback.NONE -> existing.copy(
+                        liked = false,
+                        disliked = false
+                    )
+                }
+                if (status == TrackFeedback.NONE &&
+                    updated.playCount == 0 &&
+                    updated.skipCount == 0 &&
+                    !updated.isSeed
+                ) {
+                    map.remove(resolvedKey)
+                } else {
+                    map[resolvedKey] = updated
+                }
+            } else if (status != TrackFeedback.NONE) {
+                val cleanT = cleanTitle(title)
+                val cleanA = cleanArtist(artist)
+                if (cleanT.isNotBlank() && !isKnownGenericArtist(cleanA) && resolvedKey != "|") {
+                    map[resolvedKey] = HistoryEntry(
+                        key = resolvedKey,
+                        title = cleanT,
+                        artist = cleanA,
+                        liked = status == TrackFeedback.LIKED,
+                        disliked = status == TrackFeedback.DISLIKED,
+                        lastPlayedAt = now,
+                        videoId = videoId
+                    )
+                }
+            }
+            pruneHistoryLocked(map)
+            saveHistoryLocked(appCtx, map)
         }
     }
 
@@ -1655,6 +1766,11 @@ object DeezerRecommendationEngine {
                     } else {
                         obj.optString("seedStyleId").takeIf { it.isNotBlank() }
                     }
+                    val videoId = if (obj.isNull("videoId")) {
+                        null
+                    } else {
+                        obj.optString("videoId").takeIf { it.isNotBlank() }
+                    }
 
                     result[key] = HistoryEntry(
                         key = key,
@@ -1707,6 +1823,7 @@ object DeezerRecommendationEngine {
                         put("deezerArtistId", e.deezerArtistId)
                         put("isSeed", e.isSeed)
                         put("seedStyleId", e.seedStyleId ?: JSONObject.NULL)
+                        put("videoId", e.videoId ?: JSONObject.NULL)
                     }
                 )
             }
