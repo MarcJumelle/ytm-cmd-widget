@@ -1,14 +1,17 @@
 package com.ytm.cmdwidget
 
-import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
-import android.provider.MediaStore
+import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -59,8 +62,12 @@ import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 class YtmWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = YtmGlanceWidget()
@@ -844,20 +851,6 @@ private fun dispatchMediaButton(context: Context, keyCode: Int): Boolean? {
     }
 }
 
-private fun startFirstAvailable(context: Context, primary: Intent, fallback: Intent): Boolean {
-    return try {
-        context.startActivity(primary)
-        true
-    } catch (_: Exception) {
-        try {
-            context.startActivity(fallback)
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
-}
-
 private fun openBrowserFallback(
     context: Context,
     track: TrackSuggestion,
@@ -875,35 +868,91 @@ private fun openBrowserFallback(
     }.isSuccess
 }
 
-private fun openYtmOrBrowserFallback(
-    context: Context,
-    track: TrackSuggestion,
-    directVideoId: String?
-): Boolean {
-    return if (!directVideoId.isNullOrBlank()) {
-        val audioUri = Uri.parse("https://music.youtube.com/watch?v=$directVideoId")
-        val ytmIntent = Intent(Intent.ACTION_VIEW, audioUri).apply {
-            setPackage(TrackConstants.YTM_PACKAGE)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+private fun normalizeTrackLabel(raw: String?): String =
+    raw.orEmpty().trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+
+private fun titlesMatch(actual: String, target: String): Boolean {
+    if (actual.isEmpty() || target.isEmpty()) return false
+    return actual == target || actual.contains(target) || target.contains(actual)
+}
+
+private suspend fun awaitBackgroundPlaybackStart(
+    controller: MediaController,
+    baselineTitle: String,
+    targetTitle: String,
+    wasNotPlaying: Boolean,
+    initialWaitMs: Long,
+    bufferingGraceMs: Long = 4_500L
+): Pair<Boolean, Boolean> {
+    val baseNorm = normalizeTrackLabel(baselineTitle)
+    val targetNorm = normalizeTrackLabel(targetTitle)
+    val sawBuffering = AtomicBoolean(false)
+
+    fun hasStarted(state: PlaybackState?, metadata: MediaMetadata?): Boolean {
+        val pbState = state?.state
+        if (pbState == PlaybackState.STATE_BUFFERING || pbState == PlaybackState.STATE_CONNECTING) {
+            sawBuffering.set(true)
         }
-        val browserFallback = Intent(Intent.ACTION_VIEW, audioUri)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startFirstAvailable(context, ytmIntent, browserFallback)
-    } else {
-        val searchQuery = "${track.artist} ${track.title}".trim()
-        val playSearchIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
-            setPackage(TrackConstants.YTM_PACKAGE)
-            putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/audio")
-            putExtra(MediaStore.EXTRA_MEDIA_ARTIST, track.artist)
-            putExtra(MediaStore.EXTRA_MEDIA_TITLE, track.title)
-            putExtra(SearchManager.QUERY, searchQuery)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        val q = URLEncoder.encode(searchQuery, "UTF-8")
-        val webSearchFallback = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$q"))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startFirstAvailable(context, playSearchIntent, webSearchFallback)
+        val metaTitle = normalizeTrackLabel(
+            metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+        )
+        if (!MusicListenerService.isActivelyPlaying(pbState)) return false
+
+        val changedFromBaseline = metaTitle.isNotEmpty() && baseNorm.isNotEmpty() && metaTitle != baseNorm
+        val matchesTarget = titlesMatch(metaTitle, targetNorm)
+        val startedSameTitle = wasNotPlaying && matchesTarget
+        return changedFromBaseline || (baseNorm.isEmpty() && matchesTarget) || startedSameTitle
     }
+
+    suspend fun waitForTransition(timeoutMs: Long): Boolean {
+        var registered: MediaController.Callback? = null
+        return try {
+            withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    val done = AtomicBoolean(false)
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    val callback = object : MediaController.Callback() {
+                        override fun onPlaybackStateChanged(state: PlaybackState?) {
+                            Log.d(YtmPlaybackController.LOG_TAG, "cb state=${state?.state}")
+                            val meta = runCatching { controller.metadata }.getOrNull()
+                            if (hasStarted(state, meta) && done.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(true)
+                            }
+                        }
+
+                        override fun onMetadataChanged(metadata: MediaMetadata?) {
+                            val t = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                            Log.d(YtmPlaybackController.LOG_TAG, "cb meta='$t'")
+                            val state = runCatching { controller.playbackState }.getOrNull()
+                            if (hasStarted(state, metadata) && done.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(true)
+                            }
+                        }
+                    }
+                    registered = callback
+                    runCatching { controller.registerCallback(callback, mainHandler) }
+                    cont.invokeOnCancellation {
+                        runCatching { controller.unregisterCallback(callback) }
+                    }
+                    val initState = runCatching { controller.playbackState }.getOrNull()
+                    val initMeta = runCatching { controller.metadata }.getOrNull()
+                    if (hasStarted(initState, initMeta) && done.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(true)
+                    }
+                }
+            } ?: false
+        } finally {
+            registered?.let { runCatching { controller.unregisterCallback(it) } }
+        }
+    }
+
+    var started = waitForTransition(initialWaitMs)
+    if (!started && sawBuffering.get()) {
+        Log.d(YtmPlaybackController.LOG_TAG, "Buffering détecté -> prolongation ${bufferingGraceMs}ms")
+        started = waitForTransition(bufferingGraceMs)
+    }
+    return started to sawBuffering.get()
 }
 
 class PlayPauseAction : ActionCallback {
@@ -1004,82 +1053,129 @@ class PlaySlotAction : ActionCallback {
             track.videoId
         }
 
-        val playResult = YtmPlaybackController.playOrOpen(
-            context = context,
-            title = track.title,
-            artist = track.artist,
-            videoId = directVideoId
+        val controller = YtmPlaybackController.findActiveYtmController(context)
+        Log.d(
+            YtmPlaybackController.LOG_TAG,
+            "Slot $index '${track.title}' videoId=${directVideoId ?: "null"} | ${
+                YtmPlaybackController.formatSessionDiagnostics(context, controller)
+            }"
         )
 
-        var openedApp = playResult == YtmPlayResult.OPENED_APP
-        if (playResult == YtmPlayResult.FAILED) {
-            if (!openBrowserFallback(context, track, directVideoId)) return
-        }
-
-        val replaceResult = MusicRepository.replaceSlotWithNewTrack(context, index, track.videoId)
-        if (replaceResult != null) {
-            val (style, needsWork) = replaceResult
-            YtmGlanceWidget().updateAll(context)
-            if (needsWork) {
-                SuggestionsWorker.enqueue(context, style = style, forceNetwork = false)
-            }
-        }
-
-        if (playResult == YtmPlayResult.FAILED) return
+        val baselineTitle = runCatching {
+            controller?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: controller?.metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+        }.getOrNull().orEmpty().ifBlank { previousTitle }
+        val wasNotPlaying = !MusicListenerService.isActivelyPlaying(
+            runCatching { controller?.playbackState?.state }.getOrNull()
+        )
 
         var started = false
-        if (playResult == YtmPlayResult.SENT_BACKGROUND) {
-            var elapsed = 0L
-            var sawBuffering = false
-            while (elapsed < 5000L) {
-                delay(300L)
-                elapsed += 300L
-                MusicListenerService.syncWithActiveMediaSessionSuspend(context)
-                val state = MusicListenerService.getYtmController(context)?.playbackState?.state
-                val currentTitle = MusicRepository.getCurrentTitle(context)
-                if (state == PlaybackState.STATE_BUFFERING || state == PlaybackState.STATE_CONNECTING) {
-                    sawBuffering = true
+        var openedApp = false
+        var dispatchedAny = false
+
+        if (controller != null) {
+            val strategies = YtmPlaybackController.getAvailableBackgroundStrategies(controller, directVideoId)
+            Log.d(YtmPlaybackController.LOG_TAG, "Stratégies arrière-plan: $strategies")
+
+            for (strategy in strategies) {
+                val sent = YtmPlaybackController.dispatchBackgroundPlay(
+                    controller = controller,
+                    strategy = strategy,
+                    title = track.title,
+                    artist = track.artist,
+                    videoId = directVideoId
+                )
+                if (!sent) continue
+                if (!dispatchedAny) {
+                    dispatchedAny = true
+                    val replaceResult = MusicRepository.replaceSlotWithNewTrack(context, index, track.videoId)
+                    if (replaceResult != null) {
+                        val (style, needsWork) = replaceResult
+                        YtmGlanceWidget().updateAll(context)
+                        if (needsWork) SuggestionsWorker.enqueue(context, style = style, forceNetwork = false)
+                    }
                 }
-                if (MusicListenerService.isActivelyPlaying(state) && currentTitle != previousTitle) {
+                val waitMs = if (strategy == YtmBackgroundStrategy.URI) 3_000L else 5_000L
+                val (ok, sawBuffering) = awaitBackgroundPlaybackStart(
+                    controller = controller,
+                    baselineTitle = baselineTitle,
+                    targetTitle = track.title,
+                    wasNotPlaying = wasNotPlaying,
+                    initialWaitMs = waitMs
+                )
+                Log.d(YtmPlaybackController.LOG_TAG, "Résultat $strategy: started=$ok sawBuffering=$sawBuffering")
+                if (ok) {
                     started = true
                     break
                 }
-                if (!sawBuffering && elapsed >= 2700L) {
+                if (sawBuffering) {
+                    // Ne relance pas une autre commande ni l'app si YT Music est déjà en chargement
                     break
                 }
             }
+        }
 
-            // Si la session en arrière-plan a ignoré playFromSearch (ex: compte gratuit / session figée),
-            // on ouvre YT Music directement sans interrompre un chargement déjà en cours.
-            if (!started && !(sawBuffering && MusicRepository.getCurrentTitle(context) != previousTitle)) {
-                openedApp = openYtmOrBrowserFallback(context, track, directVideoId)
+        if (!started) {
+            val curMetaTitle = runCatching {
+                controller?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                    ?: controller?.metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+            }.getOrNull()
+            val shouldOpen = controller == null ||
+                !MusicListenerService.isPlayingOrTransitioning(
+                    runCatching { controller.playbackState?.state }.getOrNull()
+                ) ||
+                normalizeTrackLabel(curMetaTitle) == normalizeTrackLabel(baselineTitle)
+
+            if (shouldOpen) {
+                Log.w(YtmPlaybackController.LOG_TAG, "Fallback ouverture YT Music")
+                openedApp = YtmPlaybackController.openYouTubeMusic(
+                    context = context,
+                    title = track.title,
+                    artist = track.artist,
+                    videoId = directVideoId
+                )
+                if (!openedApp && !openBrowserFallback(context, track, directVideoId)) return
+            }
+        }
+
+        if (!dispatchedAny) {
+            val replaceResult = MusicRepository.replaceSlotWithNewTrack(context, index, track.videoId)
+            if (replaceResult != null) {
+                val (style, needsWork) = replaceResult
+                YtmGlanceWidget().updateAll(context)
+                if (needsWork) SuggestionsWorker.enqueue(context, style = style, forceNetwork = false)
             }
         }
 
         if (openedApp && !started) {
+            val baseNorm = normalizeTrackLabel(baselineTitle)
+            val targetNorm = normalizeTrackLabel(track.title)
             var elapsed = 0L
-            while (elapsed < 4500L) {
+            while (elapsed < 4_500L) {
                 delay(300L)
                 elapsed += 300L
                 MusicListenerService.syncWithActiveMediaSessionSuspend(context)
-                val controller = MusicListenerService.getYtmController(context)
-                val currentTitle = MusicRepository.getCurrentTitle(context)
-                if (MusicListenerService.isActivelyPlaying(controller?.playbackState?.state) &&
-                    currentTitle != previousTitle
+                val c = MusicListenerService.getYtmController(context)
+                val curTitle = runCatching {
+                    c?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                        ?: c?.metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                }.getOrNull().orEmpty().ifBlank { MusicRepository.getCurrentTitle(context) }
+                val curNorm = normalizeTrackLabel(curTitle)
+                if (MusicListenerService.isActivelyPlaying(c?.playbackState?.state) &&
+                    (curNorm != baseNorm || (wasNotPlaying && titlesMatch(curNorm, targetNorm)))
                 ) {
                     started = true
                     break
                 }
             }
-
             if (started) {
-                try {
+                runCatching {
                     val homeIntent = Intent(Intent.ACTION_MAIN).apply {
                         addCategory(Intent.CATEGORY_HOME)
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK
                     }
                     context.startActivity(homeIntent)
-                } catch (_: Exception) { }
+                }
                 delay(250L)
             }
         }
