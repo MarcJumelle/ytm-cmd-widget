@@ -93,7 +93,7 @@ object DeezerRecommendationEngine {
         val tagsCheckedAt: Long = 0L,
         val deezerArtistId: Long = 0L,
         val isSeed: Boolean = false,
-        val seedStyleId: String? = null
+        val seedStyleId: String? = null,
         val videoId: String? = null
     )
 
@@ -990,98 +990,6 @@ object DeezerRecommendationEngine {
         val artistCounts = HashMap<String, Int>()
         candidatesById.values
             .sortedByDescending { it.score + (Math.random() * 0.25) }
-            .filter { cand ->
-                val aKey = normalizeSimple(cand.track.artist)
-                val count = artistCounts[aKey] ?: 0
-                if (count >= MAX_TRACKS_PER_ARTIST_IN_POOL) {
-                    false
-                } else {
-                    artistCounts[aKey] = count + 1
-                    true
-                }
-            }
-            .take(MAX_POOL_SIZE)
-            .map { it.track }
-    }
-
-        val candidatesById = LinkedHashMap<String, Candidate>()
-        val seedKeys = seeds.map { it.key }.toSet()
-        val seedArtists = seeds.map { normalizeSimple(it.artist) }.toSet()
-
-        fun addCandidate(titleRaw: String, artistRaw: String, score: Double) {
-            val t = cleanTitle(titleRaw)
-            val a = cleanArtist(artistRaw)
-            if (t.isBlank() || a.isBlank()) return
-            val normKey = historyKey(t, a)
-            if (normKey in dislikedTrackKeys || normKey in seedKeys) return
-            val id = syntheticTrackId(t, a)
-            val existing = candidatesById[id]
-            if (existing == null || score > existing.score) {
-                candidatesById[id] = Candidate(
-                    track = TrackSuggestion(videoId = id, title = t, artist = a, style = style),
-                    score = score
-                )
-            }
-        }
-
-        for (seed in seeds) {
-            if (isCancelled()) return@withContext emptyList()
-            val dzArtistId = resolveAndCacheDeezerArtistId(ctx, seed)
-            if (dzArtistId <= 0L) continue
-
-            fetchDeezerArtistRadio(dzArtistId, limit = 25).forEach { (t, a) ->
-                val bonus = if (normalizeSimple(a) in seedArtists) 0.1 else 0.85
-                addCandidate(t, a, bonus)
-            }
-
-            if (isCancelled()) return@withContext emptyList()
-
-            val related = fetchDeezerRelatedArtists(dzArtistId, limit = 12)
-                .filter { normalizeSimple(it.second) !in seedArtists }
-                .shuffled()
-                .take(4)
-
-            for ((relId, _) in related) {
-                if (isCancelled()) return@withContext emptyList()
-                fetchDeezerArtistTopTracks(relId, limit = 4).forEach { (t, a) ->
-                    addCandidate(t, a, 0.75)
-                }
-            }
-        }
-
-        if (candidatesById.size < 32) {
-            val queries = playlistQueriesForStyle(wantedStyleId, apiQuery).shuffled().take(2)
-            for (query in queries) {
-                if (isCancelled()) return@withContext emptyList()
-                val playlistIds = searchDeezerPlaylists(query, limit = 5).shuffled().take(2)
-                for (pid in playlistIds) {
-                    if (isCancelled()) return@withContext emptyList()
-                    fetchDeezerPlaylistTracks(pid, limit = 40).forEach { (t, a) ->
-                        addCandidate(t, a, 0.35)
-                    }
-                    if (candidatesById.size >= 60) break
-                }
-            }
-        }
-
-        if (candidatesById.size < 24) {
-            val genreId = resolveDeezerGenreId(wantedStyleId, apiQuery)
-            if (genreId > 0L) {
-                val artists = fetchDeezerGenreArtists(genreId).shuffled().take(6)
-                for (artistId in artists) {
-                    if (isCancelled()) return@withContext emptyList()
-                    fetchDeezerArtistTopTracks(artistId, limit = 4).forEach { (t, a) ->
-                        addCandidate(t, a, 0.25)
-                    }
-                }
-            }
-        }
-
-        if (candidatesById.isEmpty()) return@withContext emptyList()
-
-        val artistCounts = HashMap<String, Int>()
-        candidatesById.values
-            .sortedByDescending { it.score + (Math.random() * 0.30) }
             .filter { cand ->
                 val aKey = normalizeSimple(cand.track.artist)
                 val count = artistCounts[aKey] ?: 0
