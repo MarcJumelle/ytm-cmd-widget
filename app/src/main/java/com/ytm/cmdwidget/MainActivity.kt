@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +28,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -105,7 +105,7 @@ private enum class FeedbackFilter {
     DISLIKED
 }
 
-private data class CmdPalette(
+internal data class CmdPalette(
     val rootBg: Color = Color(0xFF0A0A0A),
     val cardSurface: Color = Color(0xFF141414),
     val border: Color = Color(0xFF2E2E2E),
@@ -117,7 +117,7 @@ private data class CmdPalette(
     val danger: Color = Color(0xFFE06C75)
 )
 
-private fun isNotificationListenerEnabled(context: Context): Boolean {
+internal fun isNotificationListenerEnabled(context: Context): Boolean {
     val flat = Settings.Secure.getString(
         context.contentResolver,
         "enabled_notification_listeners"
@@ -161,6 +161,7 @@ private fun CmdConfigApp() {
     var listenerEnabled by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
     var nowTitle by remember { mutableStateOf("") }
     var nowArtist by remember { mutableStateOf("") }
+    var showOnboarding by remember { mutableStateOf(!OnboardingPrefs.isDone(context)) }
 
     fun reloadNowPlaying() {
         scope.launch {
@@ -239,238 +240,251 @@ private fun CmdConfigApp() {
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.rootBg)
-    ) {
-        Column(
+    if (showOnboarding) {
+        OnboardingScreen(
+            savedConfig = savedConfig,
+            palette = palette,
+            onFinished = {
+                showOnboarding = false
+                configVersion++
+                reloadNowPlaying()
+            }
+        )
+    } else {
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .background(palette.rootBg)
         ) {
-            CmdCard(palette = palette) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(palette.pill)
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        val suffix = if (isSyncing) " ..." else ""
-                        CmdText(
-                            text = "● YTM CMD CONFIG$suffix",
-                            color = palette.cmdGreenText,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Spacer(modifier = Modifier.weight(1f))
-                    CmdPillButton(
-                        text = "↻ SYNC",
-                        bg = palette.pill,
-                        fg = if (isSyncing) palette.textMuted else palette.cmdGreenText,
-                        height = 30.dp,
-                        horizontalPadding = 12.dp,
-                        fontSize = 10.sp,
-                        onClick = {
-                            triggerGlobalSync(forceNetwork = true, message = "Synchronisation envoyée au widget.")
-                        }
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                DotMatrixBanner(
-                    text = "YTM CMD",
-                    textColor = palette.textPrimary,
-                    preserveAccents = savedConfig.preserveDotAccents,
-                    maxWidthDp = LocalConfiguration.current.screenWidthDp.toFloat() - 60f
-                )
-
-                Spacer(modifier = Modifier.height(3.dp))
-                CmdText(
-                    text = "Genres, inspirations & rendu dot-matrix",
-                    color = palette.textMuted,
-                    fontSize = 10.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                CmdDottedLine(palette)
-                Spacer(modifier = Modifier.height(6.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    ConfigTab.values().forEach { tab ->
-                        val selected = tab == activeTab
-                        CmdPillButton(
-                            text = tab.label,
-                            bg = if (selected) palette.cmdGreen else palette.pill,
-                            fg = if (selected) Color.Black else palette.textMuted,
-                            modifier = Modifier.weight(1f),
-                            height = 32.dp,
-                            fontSize = 10.sp,
-                            onClick = {
-                                activeTab = tab
-                                statusMessage = null
-                                if (tab == ConfigTab.SYSTEM) reloadNowPlaying()
-                            }
-                        )
-                    }
-                }
-            }
-
-            if (statusMessage != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 CmdCard(palette = palette) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CmdText(
-                            text = "● $statusMessage",
-                            color = palette.cmdGreenText,
-                            fontSize = 10.sp,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.pill)
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            val suffix = if (isSyncing) " ..." else ""
+                            CmdText(
+                                text = "● YTM CMD CONFIG$suffix",
+                                color = palette.cmdGreenText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
                         CmdPillButton(
-                            text = "OK",
+                            text = "↻ SYNC",
                             bg = palette.pill,
-                            fg = palette.textMuted,
-                            height = 26.dp,
-                            horizontalPadding = 10.dp,
-                            fontSize = 9.sp,
-                            onClick = { statusMessage = null }
+                            fg = if (isSyncing) palette.textMuted else palette.cmdGreenText,
+                            height = 30.dp,
+                            horizontalPadding = 12.dp,
+                            fontSize = 10.sp,
+                            onClick = {
+                                triggerGlobalSync(forceNetwork = true, message = "Synchronisation envoyée au widget.")
+                            }
                         )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    DotMatrixBanner(
+                        text = "YTM CMD",
+                        textColor = palette.textPrimary,
+                        preserveAccents = savedConfig.preserveDotAccents,
+                        maxWidthDp = LocalConfiguration.current.screenWidthDp.toFloat() - 60f
+                    )
+
+                    Spacer(modifier = Modifier.height(3.dp))
+                    CmdText(
+                        text = "Genres, inspirations & rendu dot-matrix",
+                        color = palette.textMuted,
+                        fontSize = 10.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    CmdDottedLine(palette)
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        ConfigTab.values().forEach { tab ->
+                            val selected = tab == activeTab
+                            CmdPillButton(
+                                text = tab.label,
+                                bg = if (selected) palette.cmdGreen else palette.pill,
+                                fg = if (selected) Color.Black else palette.textMuted,
+                                modifier = Modifier.weight(1f),
+                                height = 32.dp,
+                                fontSize = 10.sp,
+                                onClick = {
+                                    activeTab = tab
+                                    statusMessage = null
+                                    if (tab == ConfigTab.SYSTEM) reloadNowPlaying()
+                                }
+                            )
+                        }
                     }
                 }
-            }
 
-            when (activeTab) {
-                ConfigTab.GENRES -> GenresTabContent(
-                    savedConfig = savedConfig,
-                    configVersion = configVersion,
-                    palette = palette,
-                    onSaveStyles = { updatedStyles, changedQueryStyleIds, msg ->
-                        scope.launch {
-                            // Ne détache que les inspirations d'un style supprimé ; les styles désactivés gardent les leurs
-                            val newSeeds = savedConfig.seeds.map { seed ->
-                                if (seed.styleId != null && updatedStyles.none { it.id == seed.styleId }) {
-                                    seed.copy(styleId = null)
-                                } else {
-                                    seed
-                                }
-                            }
-                            val saved = withContext(Dispatchers.IO) {
-                                val next = WidgetConfigStore.save(
-                                    context,
-                                    savedConfig.copy(styles = updatedStyles, seeds = newSeeds)
-                                )
-                                val enabledIds = next.enabledStyles().map { it.id }
-                                if (MusicRepository.getActiveStyle(context) !in enabledIds) {
-                                    MusicRepository.switchStyleLocally(context, enabledIds.first())
-                                }
-                                DeezerRecommendationEngine.applyConfigSeeds(context, next.seeds)
-                                YtmGlanceWidget().updateAll(context)
-                                changedQueryStyleIds.forEach { sid ->
-                                    if (sid in enabledIds) {
-                                        SuggestionsWorker.enqueue(context, style = sid, forceNetwork = true)
-                                    }
-                                }
-                                next
-                            }
-                            if (msg != null) {
-                                val count = saved.enabledStyles().size
-                                statusMessage = "$msg ($count actif${if (count > 1) "s" else ""})"
-                            }
-                        }
-                    },
-                    onError = { statusMessage = it }
-                )
-
-                ConfigTab.SEEDS -> SeedsTabContent(
-                    savedConfig = savedConfig,
-                    palette = palette,
-                    nowTitle = nowTitle,
-                    nowArtist = nowArtist,
-                    onUpdateSeeds = { updatedSeeds, targetStyleId, msg ->
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                val next = WidgetConfigStore.save(
-                                    context,
-                                    savedConfig.copy(seeds = updatedSeeds)
-                                )
-                                DeezerRecommendationEngine.applyConfigSeeds(context, next.seeds)
-                                if (targetStyleId != null) {
-                                    SuggestionsWorker.enqueue(context, style = targetStyleId, forceNetwork = true)
-                                }
-                                YtmGlanceWidget().updateAll(context)
-                            }
-                            statusMessage = msg
-                        }
-                    },
-                    onError = { statusMessage = it }
-                )
-
-                ConfigTab.SYSTEM -> SystemTabContent(
-                    savedConfig = savedConfig,
-                    palette = palette,
-                    listenerEnabled = listenerEnabled,
-                    onOpenListenerSettings = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        }
-                    },
-                    onRefreshStatus = { reloadNowPlaying() },
-                    onToggleAccents = { enabled ->
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                WidgetConfigStore.save(context, savedConfig.copy(preserveDotAccents = enabled))
-                                YtmGlanceWidget().updateAll(context)
-                            }
-                            statusMessage = if (enabled) {
-                                "Accents dot-matrix activés (É, È, Ç)."
-                            } else {
-                                "Mode ASCII activé (E, C)."
-                            }
-                        }
-                    },
-                    onExportJson = { exportLauncher.launch("ytm_cmd_config.json") },
-                    onImportJson = {
-                        importLauncher.launch(
-                            arrayOf("application/json", "text/plain", "application/octet-stream")
-                        )
-                    },
-                    onResetAll = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                val reset = WidgetConfigStore.resetToDefaults(context)
-                                DeezerRecommendationEngine.applyConfigSeeds(context, reset.seeds)
-                                MusicRepository.switchStyleLocally(context, reset.enabledStyles().first().id)
-                                YtmGlanceWidget().updateAll(context)
-                                SuggestionsWorker.enqueue(
-                                    context,
-                                    style = reset.enabledStyles().first().id,
-                                    forceNetwork = true
-                                )
-                            }
-                            configVersion++
-                            statusMessage = "Configuration réinitialisée par défaut."
+                if (statusMessage != null) {
+                    CmdCard(palette = palette) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CmdText(
+                                text = "● $statusMessage",
+                                color = palette.cmdGreenText,
+                                fontSize = 10.sp,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            CmdPillButton(
+                                text = "OK",
+                                bg = palette.pill,
+                                fg = palette.textMuted,
+                                height = 26.dp,
+                                horizontalPadding = 10.dp,
+                                fontSize = 9.sp,
+                                onClick = { statusMessage = null }
+                            )
                         }
                     }
-                )
-            }
+                }
 
-            Spacer(modifier = Modifier.height(10.dp))
+                when (activeTab) {
+                    ConfigTab.GENRES -> GenresTabContent(
+                        savedConfig = savedConfig,
+                        configVersion = configVersion,
+                        palette = palette,
+                        onSaveStyles = { updatedStyles, changedQueryStyleIds, msg ->
+                            scope.launch {
+                                // Ne détache que les inspirations d'un style supprimé ; les styles désactivés gardent les leurs
+                                val newSeeds = savedConfig.seeds.map { seed ->
+                                    if (seed.styleId != null && updatedStyles.none { it.id == seed.styleId }) {
+                                        seed.copy(styleId = null)
+                                    } else {
+                                        seed
+                                    }
+                                }
+                                val saved = withContext(Dispatchers.IO) {
+                                    val next = WidgetConfigStore.save(
+                                        context,
+                                        savedConfig.copy(styles = updatedStyles, seeds = newSeeds)
+                                    )
+                                    val enabledIds = next.enabledStyles().map { it.id }
+                                    if (MusicRepository.getActiveStyle(context) !in enabledIds) {
+                                        MusicRepository.switchStyleLocally(context, enabledIds.first())
+                                    }
+                                    DeezerRecommendationEngine.applyConfigSeeds(context, next.seeds)
+                                    YtmGlanceWidget().updateAll(context)
+                                    changedQueryStyleIds.forEach { sid ->
+                                        if (sid in enabledIds) {
+                                            SuggestionsWorker.enqueue(context, style = sid, forceNetwork = true)
+                                        }
+                                    }
+                                    next
+                                }
+                                if (msg != null) {
+                                    val count = saved.enabledStyles().size
+                                    statusMessage = "$msg ($count actif${if (count > 1) "s" else ""})"
+                                }
+                            }
+                        },
+                        onError = { statusMessage = it }
+                    )
+
+                    ConfigTab.SEEDS -> SeedsTabContent(
+                        savedConfig = savedConfig,
+                        palette = palette,
+                        nowTitle = nowTitle,
+                        nowArtist = nowArtist,
+                        onUpdateSeeds = { updatedSeeds, targetStyleId, msg ->
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    val next = WidgetConfigStore.save(
+                                        context,
+                                        savedConfig.copy(seeds = updatedSeeds)
+                                    )
+                                    DeezerRecommendationEngine.applyConfigSeeds(context, next.seeds)
+                                    if (targetStyleId != null) {
+                                        SuggestionsWorker.enqueue(context, style = targetStyleId, forceNetwork = true)
+                                    }
+                                    YtmGlanceWidget().updateAll(context)
+                                }
+                                statusMessage = msg
+                            }
+                        },
+                        onError = { statusMessage = it }
+                    )
+
+                    ConfigTab.SYSTEM -> SystemTabContent(
+                        savedConfig = savedConfig,
+                        palette = palette,
+                        listenerEnabled = listenerEnabled,
+                        onOpenListenerSettings = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            }
+                        },
+                        onRefreshStatus = { reloadNowPlaying() },
+                        onToggleAccents = { enabled ->
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    WidgetConfigStore.save(context, savedConfig.copy(preserveDotAccents = enabled))
+                                    YtmGlanceWidget().updateAll(context)
+                                }
+                                statusMessage = if (enabled) {
+                                    "Accents dot-matrix activés (É, È, Ç)."
+                                } else {
+                                    "Mode ASCII activé (E, C)."
+                                }
+                            }
+                        },
+                        onExportJson = { exportLauncher.launch("ytm_cmd_config.json") },
+                        onImportJson = {
+                            importLauncher.launch(
+                                arrayOf("application/json", "text/plain", "application/octet-stream")
+                            )
+                        },
+                        onResetAll = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    val reset = WidgetConfigStore.resetToDefaults(context)
+                                    DeezerRecommendationEngine.applyConfigSeeds(context, reset.seeds)
+                                    MusicRepository.switchStyleLocally(context, reset.enabledStyles().first().id)
+                                    YtmGlanceWidget().updateAll(context)
+                                    SuggestionsWorker.enqueue(
+                                        context,
+                                        style = reset.enabledStyles().first().id,
+                                        forceNetwork = true
+                                    )
+                                }
+                                configVersion++
+                                statusMessage = "Configuration réinitialisée par défaut."
+                            }
+                        },
+                        onOpenOnboarding = { showOnboarding = true }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+            }
         }
     }
 }
@@ -1638,7 +1652,8 @@ private fun SystemTabContent(
     onToggleAccents: (Boolean) -> Unit,
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
-    onResetAll: () -> Unit
+    onResetAll: () -> Unit,
+    onOpenOnboarding: () -> Unit
 ) {
     var confirmReset by remember { mutableStateOf(false) }
 
@@ -1762,11 +1777,21 @@ private fun SystemTabContent(
                 onClick = { confirmReset = true }
             )
         }
+        Spacer(modifier = Modifier.height(6.dp))
+        CmdPillButton(
+            text = "RELANCER LE GUIDE DE DÉMARRAGE",
+            bg = palette.pill,
+            fg = palette.cmdGreenText,
+            modifier = Modifier.fillMaxWidth(),
+            height = 34.dp,
+            fontSize = 9.sp,
+            onClick = onOpenOnboarding
+        )
     }
 }
 
 @Composable
-private fun CmdCard(palette: CmdPalette, content: @Composable () -> Unit) {
+internal fun CmdCard(palette: CmdPalette, content: @Composable () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1780,7 +1805,7 @@ private fun CmdCard(palette: CmdPalette, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun CmdPillButton(
+internal fun CmdPillButton(
     text: String,
     bg: Color,
     fg: Color,
@@ -1806,7 +1831,7 @@ private fun CmdPillButton(
 }
 
 @Composable
-private fun CmdTextInput(
+internal fun CmdTextInput(
     value: String,
     placeholder: String,
     palette: CmdPalette,
@@ -1902,7 +1927,7 @@ private fun CoverThumbnail(bmp: Bitmap?, palette: CmdPalette, size: Dp) {
 }
 
 @Composable
-private fun DotMatrixBanner(
+internal fun DotMatrixBanner(
     text: String,
     textColor: Color,
     preserveAccents: Boolean,
@@ -1932,7 +1957,7 @@ private fun DotMatrixBanner(
 }
 
 @Composable
-private fun CmdDottedLine(palette: CmdPalette) {
+internal fun CmdDottedLine(palette: CmdPalette) {
     CmdText(
         text = "········································································",
         color = palette.cmdGreenText,
@@ -1942,7 +1967,7 @@ private fun CmdDottedLine(palette: CmdPalette) {
 }
 
 @Composable
-private fun CmdText(
+internal fun CmdText(
     text: String,
     color: Color,
     modifier: Modifier = Modifier,
