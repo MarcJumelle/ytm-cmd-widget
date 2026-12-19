@@ -93,6 +93,7 @@ object MusicRepository {
     private val KEY_PENDING_DISLIKE_KEY = stringPreferencesKey("pending_dislike_key")
     private val KEY_PENDING_DISLIKE_TITLE = stringPreferencesKey("pending_dislike_title")
     private val KEY_PENDING_DISLIKE_VIDEO_ID = stringPreferencesKey("pending_dislike_video_id")
+    private val KEY_PENDING_DISLIKE_ARTIST = stringPreferencesKey("pending_dislike_artist")
 
     private val KEY_CURRENT_SLOTS_JSON = stringPreferencesKey("current_slots_json")
     private val KEY_SLOTS_VERSION = longPreferencesKey("slots_version")
@@ -598,7 +599,7 @@ object MusicRepository {
 
     suspend fun toggleLikeCurrent(context: Context) = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
-        var newlyLiked: Pair<String, String>? = null
+        var feedbackUpdate: Triple<String, String, Pair<TrackFeedback, String?>>? = null
         ioMutex.withLock {
             ctx.dataStore.edit { prefs ->
                 val title = prefs[KEY_NOW_TITLE] ?: return@edit
@@ -606,22 +607,35 @@ object MusicRepository {
                 val artist = prefs[KEY_NOW_ARTIST] ?: ""
                 val key = prefs[KEY_NOW_TRACK_KEY] ?: TrackUtils.normalizeTrackKey(title, artist)
                 val videoId = prefs[KEY_NOW_VIDEO_ID]
-                val updated = prefs[KEY_LIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
-                val alreadyLiked = key in updated || (videoId != null && videoId in updated)
+                val updatedLiked = prefs[KEY_LIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
+                val alreadyLiked = key in updatedLiked || (videoId != null && videoId in updatedLiked)
                 if (alreadyLiked) {
-                    updated.remove(key)
-                    if (videoId != null) updated.remove(videoId)
+                    updatedLiked.remove(key)
+                    if (videoId != null) updatedLiked.remove(videoId)
+                    feedbackUpdate = Triple(title, artist, TrackFeedback.NONE to videoId)
                 } else {
-                    updated.add(key)
-                    if (videoId != null) updated.add(videoId)
-                    newlyLiked = title to artist
+                    updatedLiked.add(key)
+                    if (videoId != null) updatedLiked.add(videoId)
+                    val updatedDisliked = prefs[KEY_DISLIKED_KEYS]?.toMutableSet()
+                    if (updatedDisliked != null) {
+                        updatedDisliked.remove(key)
+                        if (videoId != null) updatedDisliked.remove(videoId)
+                        prefs[KEY_DISLIKED_KEYS] = updatedDisliked
+                    }
+                    feedbackUpdate = Triple(title, artist, TrackFeedback.LIKED to videoId)
                 }
-                prefs[KEY_LIKED_KEYS] = updated
+                prefs[KEY_LIKED_KEYS] = updatedLiked
             }
         }
-        val likedPair = newlyLiked
-        if (likedPair != null) {
-            DeezerRecommendationEngine.recordFeedback(ctx, likedPair.first, likedPair.second, isLike = true)
+        val update = feedbackUpdate
+        if (update != null) {
+            val (title, artist, pair) = update
+            val (status, videoId) = pair
+            if (status == TrackFeedback.LIKED) {
+                DeezerRecommendationEngine.recordFeedback(ctx, title, artist, isLike = true, videoId = videoId)
+            } else {
+                DeezerRecommendationEngine.setTrackFeedback(ctx, "", title, artist, TrackFeedback.NONE, videoId)
+            }
         }
     }
 
@@ -635,6 +649,7 @@ object MusicRepository {
                 val key = prefs[KEY_NOW_TRACK_KEY] ?: TrackUtils.normalizeTrackKey(title, artist)
                 prefs[KEY_PENDING_DISLIKE_KEY] = key
                 prefs[KEY_PENDING_DISLIKE_TITLE] = title
+                prefs[KEY_PENDING_DISLIKE_ARTIST] = artist
                 val videoId = prefs[KEY_NOW_VIDEO_ID]
                 if (videoId != null) {
                     prefs[KEY_PENDING_DISLIKE_VIDEO_ID] = videoId
@@ -651,6 +666,7 @@ object MusicRepository {
             ctx.dataStore.edit { prefs ->
                 prefs.remove(KEY_PENDING_DISLIKE_KEY)
                 prefs.remove(KEY_PENDING_DISLIKE_TITLE)
+                prefs.remove(KEY_PENDING_DISLIKE_ARTIST)
                 prefs.remove(KEY_PENDING_DISLIKE_VIDEO_ID)
             }
         }
@@ -658,18 +674,20 @@ object MusicRepository {
 
     suspend fun confirmPendingDislike(context: Context): Boolean = withContext(Dispatchers.IO) {
         val ctx = appContext(context)
-        var dislikedPair: Pair<String, String>? = null
+        var dislikedInfo: Triple<String, String, String?>? = null
         val shouldSkip = ioMutex.withLock {
             var skip = false
             ctx.dataStore.edit { prefs ->
                 val pendingKey = prefs[KEY_PENDING_DISLIKE_KEY] ?: return@edit
                 val pendingTitle = prefs[KEY_PENDING_DISLIKE_TITLE] ?: prefs[KEY_NOW_TITLE].orEmpty()
+                val pendingArtist = prefs[KEY_PENDING_DISLIKE_ARTIST]
                 val pendingVideoId = prefs[KEY_PENDING_DISLIKE_VIDEO_ID]
                 val currentKey = prefs[KEY_NOW_TRACK_KEY]
-                val artist = if (currentKey == pendingKey) prefs[KEY_NOW_ARTIST].orEmpty() else ""
+                val artist = pendingArtist?.takeIf { it.isNotBlank() }
+                    ?: if (currentKey == pendingKey) prefs[KEY_NOW_ARTIST].orEmpty() else ""
                 skip = currentKey == pendingKey
                 if (pendingTitle.isNotBlank() && artist.isNotBlank()) {
-                    dislikedPair = pendingTitle to artist
+                    dislikedInfo = Triple(pendingTitle, artist, pendingVideoId)
                 }
 
                 val disliked = prefs[KEY_DISLIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
@@ -686,15 +704,84 @@ object MusicRepository {
 
                 prefs.remove(KEY_PENDING_DISLIKE_KEY)
                 prefs.remove(KEY_PENDING_DISLIKE_TITLE)
+                prefs.remove(KEY_PENDING_DISLIKE_ARTIST)
                 prefs.remove(KEY_PENDING_DISLIKE_VIDEO_ID)
             }
             skip
         }
-        val pair = dislikedPair
-        if (pair != null) {
-            DeezerRecommendationEngine.recordFeedback(ctx, pair.first, pair.second, isLike = false)
+        val info = dislikedInfo
+        if (info != null) {
+            DeezerRecommendationEngine.recordFeedback(
+                context = ctx,
+                rawTitle = info.first,
+                rawArtist = info.second,
+                isLike = false,
+                videoId = info.third
+            )
         }
         shouldSkip
+    }
+
+    suspend fun getFeedbackTracks(context: Context): List<FeedbackTrackItem> =
+        DeezerRecommendationEngine.getFeedbackTracks(appContext(context))
+
+    suspend fun updateFeedbackFromApp(
+        context: Context,
+        item: FeedbackTrackItem,
+        newStatus: TrackFeedback
+    ): List<FeedbackTrackItem> = withContext(Dispatchers.IO) {
+        val ctx = appContext(context)
+        DeezerRecommendationEngine.setTrackFeedback(
+            context = ctx,
+            entryKey = item.key,
+            title = item.title,
+            artist = item.artist,
+            status = newStatus,
+            videoId = item.videoId
+        )
+        val normKey = TrackUtils.normalizeTrackKey(item.title, item.artist)
+        val dzrId = DeezerRecommendationEngine.syntheticTrackId(item.title, item.artist)
+        val baseKeys = buildSet {
+            if (normKey.isNotBlank()) add(normKey)
+            add(dzrId)
+            if (!item.videoId.isNullOrBlank()) add(item.videoId)
+        }
+        val activeStyle = ioMutex.withLock {
+            var style = TrackConstants.DEFAULT_STYLE
+            ctx.dataStore.edit { prefs ->
+                style = prefs[KEY_ACTIVE_STYLE] ?: TrackConstants.DEFAULT_STYLE
+                val currentKey = prefs[KEY_NOW_TRACK_KEY]
+                val currentVideoId = prefs[KEY_NOW_VIDEO_ID]
+                val allKeys = if (currentKey == normKey && !currentVideoId.isNullOrBlank()) {
+                    baseKeys + currentVideoId
+                } else {
+                    baseKeys
+                }
+                val liked = prefs[KEY_LIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
+                val disliked = prefs[KEY_DISLIKED_KEYS]?.toMutableSet() ?: mutableSetOf()
+                when (newStatus) {
+                    TrackFeedback.LIKED -> {
+                        liked.addAll(allKeys)
+                        disliked.removeAll(allKeys)
+                    }
+                    TrackFeedback.DISLIKED -> {
+                        disliked.addAll(allKeys)
+                        liked.removeAll(allKeys)
+                    }
+                    TrackFeedback.NONE -> {
+                        liked.removeAll(allKeys)
+                        disliked.removeAll(allKeys)
+                    }
+                }
+                prefs[KEY_LIKED_KEYS] = liked
+                prefs[KEY_DISLIKED_KEYS] = disliked
+            }
+            style
+        }
+        if (newStatus == TrackFeedback.DISLIKED) {
+            SuggestionsWorker.enqueue(ctx, style = activeStyle, forceNetwork = false)
+        }
+        DeezerRecommendationEngine.getFeedbackTracks(ctx)
     }
 
     suspend fun switchStyleLocally(context: Context, newStyle: String): Boolean =
