@@ -744,7 +744,7 @@ object DeezerRecommendationEngine {
         }
     }
 
-    suspend fun buildPoolForStyle(
+   suspend fun buildPoolForStyle(
         context: Context,
         style: String,
         isCancelled: () -> Boolean
@@ -755,19 +755,76 @@ object DeezerRecommendationEngine {
         val styleConfig = configuredStyles.firstOrNull { styleKey(it.id) == wantedStyleId }
         val apiQuery = styleConfig?.apiQuery?.trim()?.ifBlank { wantedStyleId } ?: wantedStyleId
 
-        tagPendingHistoryArtists(ctx, configuredStyles, isCancelled)
-        if (isCancelled()) return@withContext emptyList()
-
-        val historySnapshot = historyMutex.withLock {
-            loadHistoryLocked(ctx).values.toList()
-        }
-
         val now = System.currentTimeMillis()
-        val dislikedTrackKeys = historySnapshot
+        val initialHistory = historyMutex.withLock { loadHistoryLocked(ctx).values.toList() }
+        val dislikedTrackKeys = initialHistory
             .filter { it.disliked }
             .map { it.key }
             .toSet()
 
+        val candidatesById = LinkedHashMap<String, Candidate>()
+        val seedKeys = HashSet<String>()
+        val seedArtists = HashSet<String>()
+
+        fun addCandidate(titleRaw: String, artistRaw: String, score: Double) {
+            val t = cleanTitle(titleRaw)
+            val a = cleanArtist(artistRaw)
+            if (t.isBlank() || a.isBlank()) return
+            val normKey = historyKey(t, a)
+            if (normKey in dislikedTrackKeys || normKey in seedKeys) return
+            val id = syntheticTrackId(t, a)
+            val existing = candidatesById[id]
+            if (existing == null || score > existing.score) {
+                candidatesById[id] = Candidate(
+                    track = TrackSuggestion(videoId = id, title = t, artist = a, style = style),
+                    score = score
+                )
+            }
+        }
+
+        // 1. Initialisation directe à partir du tag / genre Deezer
+        val genreId = resolveDeezerGenreId(wantedStyleId, apiQuery)
+        if (genreId > 0L) {
+            val artists = fetchDeezerGenreArtists(genreId).shuffled().take(8)
+            for (artistId in artists) {
+                if (isCancelled()) return@withContext emptyList()
+                fetchDeezerArtistTopTracks(artistId, limit = 4).forEach { (t, a) ->
+                    addCandidate(t, a, 0.65)
+                }
+            }
+        }
+
+        // Playlists Deezer en complément (indispensable pour les sous-genres absents de /genre)
+        if (genreId == 0L || candidatesById.size < 28) {
+            val queries = playlistQueriesForStyle(wantedStyleId, apiQuery).shuffled().take(2)
+            for (query in queries) {
+                if (isCancelled()) return@withContext emptyList()
+                val playlistIds = searchDeezerPlaylists(query, limit = 5).shuffled().take(2)
+                for (pid in playlistIds) {
+                    if (isCancelled()) return@withContext emptyList()
+                    fetchDeezerPlaylistTracks(pid, limit = 40).forEach { (t, a) ->
+                        addCandidate(t, a, 0.55)
+                    }
+                    if (candidatesById.size >= 60) break
+                }
+            }
+        }
+
+        // 2. Tagging MusicBrainz uniquement s'il reste des écoutes ou inspirations "AUTO" à classer
+        val hasPendingAuto = initialHistory.any {
+            !it.disliked &&
+                !(it.isSeed && it.seedStyleId != null && it.playCount == 0 && !it.liked) &&
+                (it.tagsCheckedAt == 0L || now - it.tagsCheckedAt > MAX_TAG_AGE_MS)
+        }
+        val historySnapshot = if (hasPendingAuto) {
+            tagPendingHistoryArtists(ctx, configuredStyles, isCancelled)
+            if (isCancelled()) return@withContext emptyList()
+            historyMutex.withLock { loadHistoryLocked(ctx).values.toList() }
+        } else {
+            initialHistory
+        }
+
+        // 3. Personnalisation prioritaire avec les inspirations / likes / écoutes de ce style
         val seeds = historySnapshot
             .filter { entry ->
                 !entry.disliked && if (entry.seedStyleId != null) {
@@ -788,6 +845,53 @@ object DeezerRecommendationEngine {
             .take(6)
             .shuffled()
             .take(3)
+
+        seedKeys.addAll(seeds.map { it.key })
+        seedArtists.addAll(seeds.map { normalizeSimple(it.artist) })
+
+        for (seed in seeds) {
+            if (isCancelled()) return@withContext emptyList()
+            val dzArtistId = resolveAndCacheDeezerArtistId(ctx, seed)
+            if (dzArtistId <= 0L) continue
+
+            fetchDeezerArtistRadio(dzArtistId, limit = 25).forEach { (t, a) ->
+                val bonus = if (normalizeSimple(a) in seedArtists) 0.30 else 0.95
+                addCandidate(t, a, bonus)
+            }
+
+            if (isCancelled()) return@withContext emptyList()
+
+            val related = fetchDeezerRelatedArtists(dzArtistId, limit = 12)
+                .filter { normalizeSimple(it.second) !in seedArtists }
+                .shuffled()
+                .take(4)
+
+            for ((relId, _) in related) {
+                if (isCancelled()) return@withContext emptyList()
+                fetchDeezerArtistTopTracks(relId, limit = 4).forEach { (t, a) ->
+                    addCandidate(t, a, 0.85)
+                }
+            }
+        }
+
+        if (candidatesById.isEmpty()) return@withContext emptyList()
+
+        val artistCounts = HashMap<String, Int>()
+        candidatesById.values
+            .sortedByDescending { it.score + (Math.random() * 0.25) }
+            .filter { cand ->
+                val aKey = normalizeSimple(cand.track.artist)
+                val count = artistCounts[aKey] ?: 0
+                if (count >= MAX_TRACKS_PER_ARTIST_IN_POOL) {
+                    false
+                } else {
+                    artistCounts[aKey] = count + 1
+                    true
+                }
+            }
+            .take(MAX_POOL_SIZE)
+            .map { it.track }
+    }
 
         val candidatesById = LinkedHashMap<String, Candidate>()
         val seedKeys = seeds.map { it.key }.toSet()
