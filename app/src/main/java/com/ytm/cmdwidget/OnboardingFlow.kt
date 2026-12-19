@@ -46,7 +46,7 @@ import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.updateAll
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner // Si Compose < 1.7 : androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalLifecycleOwner // Si Compose < 1.7 : androidx.compose.ui.platform.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
