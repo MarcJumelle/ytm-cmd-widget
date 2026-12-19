@@ -10,6 +10,7 @@ import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -46,7 +48,6 @@ import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.updateAll
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.compose.ui.platform.LocalLifecycleOwner // Si Compose < 1.7 : androidx.compose.ui.platform.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -156,8 +157,11 @@ internal fun OnboardingScreen(
 
     var step by remember { mutableStateOf(OnboardingStep.PACKS) }
     var selectedPackId by remember { mutableStateOf<String?>(ONBOARDING_PACKS.first().id) }
+    var isApplyingPack by remember { mutableStateOf(false) }
+    var isLoadingDefaults by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
+    var targetStyleId by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
     var searchResults by remember { mutableStateOf<List<DeezerTrackHit>>(emptyList()) }
@@ -190,36 +194,75 @@ internal fun OnboardingScreen(
     }
 
     fun applySelectedPackAndAdvance() {
+        if (isApplyingPack) return
         val pack = ONBOARDING_PACKS.firstOrNull { it.id == selectedPackId }
-        if (pack == null) {
-            statusMsg = null
-            step = OnboardingStep.SEEDS
-            return
-        }
         scope.launch {
-            withContext(Dispatchers.IO) {
-                val keptSeeds = savedConfig.seeds.map { seed ->
-                    if (seed.styleId != null && pack.styles.none { it.id == seed.styleId }) {
-                        seed.copy(styleId = null)
-                    } else {
-                        seed
+            isApplyingPack = true
+            statusMsg = "Chargement des titres les plus écoutés sur Deezer..."
+            val updated = withContext(Dispatchers.IO) {
+                val baseConfig = if (pack != null) {
+                    val keptSeeds = savedConfig.seeds.map { seed ->
+                        if (seed.styleId != null && pack.styles.none { it.id == seed.styleId }) {
+                            seed.copy(styleId = null)
+                        } else {
+                            seed
+                        }
                     }
-                }
-                val next = WidgetConfigStore.save(
-                    context,
-                    savedConfig.copy(
-                        styles = WidgetConfigStore.normalizeStyles(pack.styles),
-                        seeds = keptSeeds
+                    WidgetConfigStore.save(
+                        context,
+                        savedConfig.copy(
+                            styles = WidgetConfigStore.normalizeStyles(pack.styles),
+                            seeds = keptSeeds
+                        )
                     )
+                } else {
+                    savedConfig
+                }
+
+                val activeStyles = baseConfig.enabledStyles()
+                val seeded = WidgetConfigStore.populateDefaultSeedsForMissingStyles(
+                    context = context,
+                    perStyleLimit = WidgetConfigStore.DEFAULT_SEEDS_PER_STYLE,
+                    targetStyles = activeStyles,
+                    replacePreviousAutoSeeds = (pack != null)
                 )
-                val firstId = next.enabledStyles().first().id
+
+                val firstId = seeded.enabledStyles().first().id
                 MusicRepository.switchStyleLocally(context, firstId)
-                DeezerRecommendationEngine.applyConfigSeeds(context, next.seeds)
+                DeezerRecommendationEngine.applyConfigSeeds(context, seeded.seeds)
                 SuggestionsWorker.enqueue(context, style = firstId, forceNetwork = true)
                 YtmGlanceWidget().updateAll(context)
+                seeded
             }
-            statusMsg = null
+            targetStyleId = null
+            statusMsg = if (updated.seeds.isNotEmpty()) {
+                "${updated.seeds.size} inspiration(s) chargée(s) depuis les tops Deezer."
+            } else {
+                "Hors ligne : vous pourrez charger les tops Deezer à l'étape suivante."
+            }
+            isApplyingPack = false
             step = OnboardingStep.SEEDS
+        }
+    }
+
+    fun fillMissingDefaultsNow() {
+        if (isLoadingDefaults) return
+        scope.launch {
+            isLoadingDefaults = true
+            statusMsg = "Récupération des tops Deezer pour les styles vides..."
+            val updated = withContext(Dispatchers.IO) {
+                val seeded = WidgetConfigStore.populateDefaultSeedsForMissingStyles(
+                    context = context,
+                    perStyleLimit = WidgetConfigStore.DEFAULT_SEEDS_PER_STYLE,
+                    targetStyles = savedConfig.enabledStyles(),
+                    replacePreviousAutoSeeds = false
+                )
+                DeezerRecommendationEngine.applyConfigSeeds(context, seeded.seeds)
+                YtmGlanceWidget().updateAll(context)
+                seeded
+            }
+            statusMsg = "${updated.seeds.size} inspiration(s) au total."
+            isLoadingDefaults = false
         }
     }
 
@@ -313,10 +356,15 @@ internal fun OnboardingScreen(
             when (step) {
                 OnboardingStep.PACKS -> {
                     CmdCard(palette = palette) {
-                        CmdText(text = "1. CHOISISSEZ UN PROFIL DE DÉPART", color = palette.cmdGreenText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        CmdText(
+                            text = "1. CHOISISSEZ UN PROFIL DE DÉPART",
+                            color = palette.cmdGreenText,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                         Spacer(modifier = Modifier.height(3.dp))
                         CmdText(
-                            text = "Remplace les 5 pastilles du widget. Modifiable ensuite dans l'onglet GENRES.",
+                            text = "Remplace les 5 pastilles et charge les 3 titres les plus écoutés sur Deezer pour chaque style.",
                             color = palette.textMuted,
                             fontSize = 9.sp,
                             maxLines = 2
@@ -336,7 +384,7 @@ internal fun OnboardingScreen(
                                         color = if (selected) palette.cmdGreen else palette.border,
                                         shape = RoundedCornerShape(12.dp)
                                     )
-                                    .clickable { selectedPackId = pack.id }
+                                    .clickable(enabled = !isApplyingPack) { selectedPackId = pack.id }
                                     .padding(horizontal = 10.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -370,7 +418,7 @@ internal fun OnboardingScreen(
                                     color = if (keepCurrent) palette.cmdGreen else palette.border,
                                     shape = RoundedCornerShape(12.dp)
                                 )
-                                .clickable { selectedPackId = null }
+                                .clickable(enabled = !isApplyingPack) { selectedPackId = null }
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -390,7 +438,7 @@ internal fun OnboardingScreen(
 
                         Spacer(modifier = Modifier.height(10.dp))
                         CmdPillButton(
-                            text = "SUIVANT →",
+                            text = if (isApplyingPack) "CHARGEMENT TOPS DEEZER..." else "SUIVANT →",
                             bg = palette.cmdGreen,
                             fg = Color.Black,
                             modifier = Modifier.fillMaxWidth(),
@@ -402,22 +450,70 @@ internal fun OnboardingScreen(
                 }
 
                 OnboardingStep.SEEDS -> {
+                    val enabledStyles = savedConfig.enabledStyles()
+                    val missingStylesCount = enabledStyles.count { st ->
+                        savedConfig.seeds.none { it.styleId == st.id }
+                    }
+
                     CmdCard(palette = palette) {
                         CmdText(
-                            text = "2. 1 À 3 INSPIRATIONS (OPTIONNEL)",
+                            text = "2. INSPIRATIONS DE DÉPART (${savedConfig.seeds.size})",
                             color = palette.cmdGreenText,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         CmdText(
-                            text = "Ajoutez quelques titres que vous aimez (${savedConfig.seeds.size} enregistrée(s)) pour amorcer les suggestions.",
+                            text = "Les tops Deezer ont été ajoutés pour chaque style. Ajustez la sélection si besoin.",
                             color = palette.textMuted,
                             fontSize = 9.sp,
                             maxLines = 2
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
 
+                        if (missingStylesCount > 0) {
+                            Spacer(modifier = Modifier.height(7.dp))
+                            CmdPillButton(
+                                text = if (isLoadingDefaults) "CHARGEMENT..." else "↻ CHARGER LES TOPS DEEZER ($missingStylesCount STYLE(S))",
+                                bg = palette.pill,
+                                fg = palette.cmdGreenText,
+                                modifier = Modifier.fillMaxWidth(),
+                                height = 30.dp,
+                                fontSize = 9.sp,
+                                onClick = { fillMissingDefaultsNow() }
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            CmdPillButton(
+                                text = "AUTO",
+                                bg = if (targetStyleId == null) palette.cmdGreen else palette.pill,
+                                fg = if (targetStyleId == null) Color.Black else palette.textMuted,
+                                height = 26.dp,
+                                horizontalPadding = 9.dp,
+                                fontSize = 9.sp,
+                                onClick = { targetStyleId = null }
+                            )
+                            enabledStyles.forEach { st ->
+                                val selected = targetStyleId == st.id
+                                CmdPillButton(
+                                    text = st.chipLabel,
+                                    bg = if (selected) palette.cmdGreen else palette.pill,
+                                    fg = if (selected) Color.Black else palette.textMuted,
+                                    height = 26.dp,
+                                    horizontalPadding = 9.dp,
+                                    fontSize = 9.sp,
+                                    onClick = { targetStyleId = st.id }
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(7.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -470,7 +566,7 @@ internal fun OnboardingScreen(
                                         height = 30.dp,
                                         fontSize = 13.sp,
                                         onClick = {
-                                            if (!saved && !WidgetConfigStore.canAddSeedForStyle(savedConfig, null)) {
+                                            if (!saved && !WidgetConfigStore.canAddSeedForStyle(savedConfig, targetStyleId)) {
                                                 statusMsg = "Limite de ${WidgetConfigStore.MAX_SEEDS_PER_STYLE} inspirations atteinte."
                                                 return@CmdPillButton
                                             }
@@ -478,8 +574,10 @@ internal fun OnboardingScreen(
                                                 statusMsg = null
                                                 withContext(Dispatchers.IO) {
                                                     val nextSeeds = if (saved) {
+                                                        WidgetConfigStore.forgetAutoSeedKey(context, key)
                                                         savedConfig.seeds.filterNot { it.key == key }
                                                     } else {
+                                                        WidgetConfigStore.markSeedAsManual(context, key)
                                                         listOf(
                                                             SeedTrack(
                                                                 key = key,
@@ -487,11 +585,69 @@ internal fun OnboardingScreen(
                                                                 artist = hit.artist,
                                                                 deezerArtistId = hit.deezerArtistId,
                                                                 coverUrl = hit.coverUrl,
-                                                                styleId = null
+                                                                styleId = targetStyleId
                                                             )
                                                         ) + savedConfig.seeds
                                                     }
                                                     val next = WidgetConfigStore.save(context, savedConfig.copy(seeds = nextSeeds))
+                                                    DeezerRecommendationEngine.applyConfigSeeds(context, next.seeds)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (savedConfig.seeds.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            CmdDottedLine(palette)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            savedConfig.seeds.forEachIndexed { idx, seed ->
+                                if (idx > 0) Spacer(modifier = Modifier.height(4.dp))
+                                val chip = seed.styleId?.let { id -> savedConfig.findStyle(id)?.chipLabel } ?: "AUTO"
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(palette.pill)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(palette.cardSurface)
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    ) {
+                                        CmdText(
+                                            text = chip,
+                                            color = palette.cmdGreenText,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(7.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        CmdText(text = seed.title, color = palette.textPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        CmdText(text = seed.artist, color = palette.textMuted, fontSize = 9.sp)
+                                    }
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    CmdPillButton(
+                                        text = "✕",
+                                        bg = palette.cardSurface,
+                                        fg = palette.textMuted,
+                                        width = 26.dp,
+                                        height = 26.dp,
+                                        fontSize = 10.sp,
+                                        onClick = {
+                                            scope.launch {
+                                                withContext(Dispatchers.IO) {
+                                                    WidgetConfigStore.forgetAutoSeedKey(context, seed.key)
+                                                    val next = WidgetConfigStore.save(
+                                                        context,
+                                                        savedConfig.copy(seeds = savedConfig.seeds.filterNot { it.key == seed.key })
+                                                    )
                                                     DeezerRecommendationEngine.applyConfigSeeds(context, next.seeds)
                                                 }
                                             }
@@ -559,10 +715,10 @@ internal fun OnboardingScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             CmdText(
-                                text = "Lit le titre en cours et permet la lecture en arrière-plan dans YT Music sans ouvrir l'app à chaque clic.",
+                                text = "Lit le titre en cours et autorise le contrôle de la session YouTube Music (selon la version et l'abonnement YT Music, l'app peut tout de même s'ouvrir si elle refuse la lecture en arrière-plan).",
                                 color = palette.textMuted,
                                 fontSize = 9.sp,
-                                maxLines = 3
+                                maxLines = 4
                             )
                             if (!listenerEnabled) {
                                 CmdPillButton(
@@ -646,7 +802,7 @@ internal fun OnboardingScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                         CmdText(
                             text = if (canPin) {
-                                "Épinglez directement le widget sur votre écran d'accueil. Ensuite, lancez YT Music une première fois : les clics suivants piloteront la musique en arrière-plan."
+                                "Épinglez directement le widget sur votre écran d'accueil. Ensuite, lancez YT Music une première fois : les clics suivants piloteront la session en arrière-plan lorsque YT Music l'autorise."
                             } else {
                                 "Appui long sur votre écran d'accueil → Widgets → YTM CMD pour placer le widget."
                             },
