@@ -1399,7 +1399,11 @@ object DeezerRecommendationEngine {
 
     private fun resolveDeezerGenreId(wantedStyleId: String, apiQuery: String): Long {
         val genres = cachedDeezerGenres ?: run {
-            val body = httpGet("$DEEZER_API/genre", DEEZER_USER_AGENT) ?: return 0L
+            val body = httpGet(
+                urlString = "$DEEZER_API/genre",
+                userAgent = DEEZER_USER_AGENT,
+                extraHeaders = mapOf("Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.8")
+            ) ?: return 0L
             val parsed = try {
                 val arr = JSONObject(body).optJSONArray("data") ?: return 0L
                 buildList {
@@ -1418,6 +1422,10 @@ object DeezerRecommendationEngine {
         }
 
         val q = stripAccentsLower(apiQuery)
+        // 1. Correspondance exacte avec le tag choisi dans l'auto-complétion
+        genres.firstOrNull { it.second == q }?.let { return it.first }
+
+        // 2. Alias bilingues et presets courants
         val keywords = when (wantedStyleId) {
             "metal" -> if (q == "metal") listOf("metal", "rock") else null
             "rock" -> if (q == "classic rock") listOf("rock") else null
@@ -1453,8 +1461,10 @@ object DeezerRecommendationEngine {
         }.distinct()
 
         for (kw in keywords) {
-            val found = genres.firstOrNull { it.second.contains(kw) }
-            if (found != null) return found.first
+            genres.firstOrNull { it.second.startsWith(kw) }?.let { return it.first }
+        }
+        for (kw in keywords) {
+            genres.firstOrNull { it.second.contains(kw) }?.let { return it.first }
         }
         return 0L
     }
