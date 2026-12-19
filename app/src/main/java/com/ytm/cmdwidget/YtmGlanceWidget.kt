@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.AudioManager
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -857,6 +858,54 @@ private fun startFirstAvailable(context: Context, primary: Intent, fallback: Int
     }
 }
 
+private fun openBrowserFallback(
+    context: Context,
+    track: TrackSuggestion,
+    directVideoId: String?
+): Boolean {
+    val fallbackUri = if (!directVideoId.isNullOrBlank()) {
+        Uri.parse("https://music.youtube.com/watch?v=$directVideoId")
+    } else {
+        val searchQuery = "${track.artist} ${track.title}".trim()
+        val q = URLEncoder.encode(searchQuery, "UTF-8")
+        Uri.parse("https://music.youtube.com/search?q=$q")
+    }
+    return runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, fallbackUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.isSuccess
+}
+
+private fun openYtmOrBrowserFallback(
+    context: Context,
+    track: TrackSuggestion,
+    directVideoId: String?
+): Boolean {
+    return if (!directVideoId.isNullOrBlank()) {
+        val audioUri = Uri.parse("https://music.youtube.com/watch?v=$directVideoId")
+        val ytmIntent = Intent(Intent.ACTION_VIEW, audioUri).apply {
+            setPackage(TrackConstants.YTM_PACKAGE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val browserFallback = Intent(Intent.ACTION_VIEW, audioUri)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startFirstAvailable(context, ytmIntent, browserFallback)
+    } else {
+        val searchQuery = "${track.artist} ${track.title}".trim()
+        val playSearchIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            setPackage(TrackConstants.YTM_PACKAGE)
+            putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/audio")
+            putExtra(MediaStore.EXTRA_MEDIA_ARTIST, track.artist)
+            putExtra(MediaStore.EXTRA_MEDIA_TITLE, track.title)
+            putExtra(SearchManager.QUERY, searchQuery)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val q = URLEncoder.encode(searchQuery, "UTF-8")
+        val webSearchFallback = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$q"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startFirstAvailable(context, playSearchIntent, webSearchFallback)
+    }
+}
+
 class PlayPauseAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val optimisticPlaying = dispatchMediaButton(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
@@ -955,32 +1004,17 @@ class PlaySlotAction : ActionCallback {
             track.videoId
         }
 
-        val launched = if (!directVideoId.isNullOrBlank()) {
-            val audioUri = Uri.parse("https://music.youtube.com/watch?v=$directVideoId")
-            val ytmIntent = Intent(Intent.ACTION_VIEW, audioUri).apply {
-                setPackage(TrackConstants.YTM_PACKAGE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            val browserFallback = Intent(Intent.ACTION_VIEW, audioUri)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startFirstAvailable(context, ytmIntent, browserFallback)
-        } else {
-            val searchQuery = "${track.artist} ${track.title}".trim()
-            val playSearchIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
-                setPackage(TrackConstants.YTM_PACKAGE)
-                putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/audio")
-                putExtra(MediaStore.EXTRA_MEDIA_ARTIST, track.artist)
-                putExtra(MediaStore.EXTRA_MEDIA_TITLE, track.title)
-                putExtra(SearchManager.QUERY, searchQuery)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            val q = URLEncoder.encode(searchQuery, "UTF-8")
-            val webSearchFallback = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$q"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startFirstAvailable(context, playSearchIntent, webSearchFallback)
-        }
+        val playResult = YtmPlaybackController.playOrOpen(
+            context = context,
+            title = track.title,
+            artist = track.artist,
+            videoId = directVideoId
+        )
 
-        if (!launched) return
+        var openedApp = playResult == YtmPlayResult.OPENED_APP
+        if (playResult == YtmPlayResult.FAILED) {
+            if (!openBrowserFallback(context, track, directVideoId)) return
+        }
 
         val replaceResult = MusicRepository.replaceSlotWithNewTrack(context, index, track.videoId)
         if (replaceResult != null) {
@@ -991,31 +1025,63 @@ class PlaySlotAction : ActionCallback {
             }
         }
 
+        if (playResult == YtmPlayResult.FAILED) return
+
         var started = false
-        var elapsed = 0L
-        while (elapsed < 4500L) {
-            delay(300L)
-            elapsed += 300L
-            MusicListenerService.syncWithActiveMediaSessionSuspend(context)
-            val controller = MusicListenerService.getYtmController(context)
-            val currentTitle = MusicRepository.getCurrentTitle(context)
-            if (MusicListenerService.isActivelyPlaying(controller?.playbackState?.state) &&
-                currentTitle != previousTitle
-            ) {
-                started = true
-                break
+        if (playResult == YtmPlayResult.SENT_BACKGROUND) {
+            var elapsed = 0L
+            var sawBuffering = false
+            while (elapsed < 5000L) {
+                delay(300L)
+                elapsed += 300L
+                MusicListenerService.syncWithActiveMediaSessionSuspend(context)
+                val state = MusicListenerService.getYtmController(context)?.playbackState?.state
+                val currentTitle = MusicRepository.getCurrentTitle(context)
+                if (state == PlaybackState.STATE_BUFFERING || state == PlaybackState.STATE_CONNECTING) {
+                    sawBuffering = true
+                }
+                if (MusicListenerService.isActivelyPlaying(state) && currentTitle != previousTitle) {
+                    started = true
+                    break
+                }
+                if (!sawBuffering && elapsed >= 2700L) {
+                    break
+                }
+            }
+
+            // Si la session en arrière-plan a ignoré playFromSearch (ex: compte gratuit / session figée),
+            // on ouvre YT Music directement sans interrompre un chargement déjà en cours.
+            if (!started && !(sawBuffering && MusicRepository.getCurrentTitle(context) != previousTitle)) {
+                openedApp = openYtmOrBrowserFallback(context, track, directVideoId)
             }
         }
 
-        if (started) {
-            try {
-                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_HOME)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        if (openedApp && !started) {
+            var elapsed = 0L
+            while (elapsed < 4500L) {
+                delay(300L)
+                elapsed += 300L
+                MusicListenerService.syncWithActiveMediaSessionSuspend(context)
+                val controller = MusicListenerService.getYtmController(context)
+                val currentTitle = MusicRepository.getCurrentTitle(context)
+                if (MusicListenerService.isActivelyPlaying(controller?.playbackState?.state) &&
+                    currentTitle != previousTitle
+                ) {
+                    started = true
+                    break
                 }
-                context.startActivity(homeIntent)
-            } catch (_: Exception) { }
-            delay(250L)
+            }
+
+            if (started) {
+                try {
+                    val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_HOME)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    context.startActivity(homeIntent)
+                } catch (_: Exception) { }
+                delay(250L)
+            }
         }
 
         MusicListenerService.syncWithActiveMediaSessionSuspend(context)
